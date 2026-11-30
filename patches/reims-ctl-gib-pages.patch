@@ -1,0 +1,97 @@
+--- a/crates/reims-ctl/src/host.rs
++++ b/crates/reims-ctl/src/host.rs
+@@ -81,6 +81,15 @@
+         .is_ok_and(|s| matches!(s.trim(), "Y" | "1"))
+ }
+ 
++/// The free 1 GiB huge pages Linux holds (`hugepagesz=1G hugepages=N` on its command line sets
++/// them aside at boot, before memory fragments); 0 where there are none or off Linux.
++pub fn free_gib_pages() -> u64 {
++    std::fs::read_to_string("/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages")
++        .ok()
++        .and_then(|s| s.trim().parse().ok())
++        .unwrap_or(0)
++}
++
+ /// Where this CPU's standard XSAVE layout puts the AVX-512 state components 5, 6 and 7 (the
+ /// opmask, ZMM_Hi256 and Hi16_ZMM), as CPUID leaf 0xD's sub-leaves report them, where the host's OS
+ /// keeps them (XCR0 bits 5-7, which KVM offers its guests only where they are set); None where it
+--- a/crates/reims-ctl/src/runtime.rs
++++ b/crates/reims-ctl/src/runtime.rs
+@@ -597,6 +597,7 @@
+         audio_backend,
+         sound: crate::os::sound_devices(),
+         nested_vmx: crate::host::kvm_nested_vmx(),
++        gib_pages: crate::host::free_gib_pages(),
+         avx512_xstate,
+         smbios_memory_type,
+         screen,
+@@ -682,6 +683,7 @@
+             audio_backend: crate::install::default_audio_backend(&[]),
+             sound: crate::os::sound_devices(),
+             nested_vmx: crate::host::kvm_nested_vmx(),
++            gib_pages: crate::host::free_gib_pages(),
+             avx512_xstate,
+             smbios_memory_type,
+             screen: crate::host::has_screen(&vm.config.extra_env),
+--- a/crates/reims-ctl/src/qemu.rs
++++ b/crates/reims-ctl/src/qemu.rs
+@@ -140,6 +140,8 @@
+     pub sound: crate::os::SoundDevices,
+     /// Whether the host's KVM offers VMX to guests ([`crate::host::kvm_nested_vmx`]).
+     pub nested_vmx: bool,
++    /// The free 1 GiB huge pages the host holds ([`crate::host::free_gib_pages`]).
++    pub gib_pages: u64,
+     /// Whether the guest's CPU lists the AVX-512 state components in CPUID leaf 0xD, QEMU's
+     /// `x-avx512-xstate` ([`avx512_xstate`]).
+     pub avx512_xstate: bool,
+@@ -289,9 +291,12 @@
+     push(&["-machine", &machine]);
+     if c.profile.memfd_ram(ctx.host) {
+         // Resident from the start, made by as many threads as the guest has vCPUs (the module
+-        // doc).
++        // doc). On the 1 GiB pages the host set aside at boot where they hold all of it: one TLB
++        // entry a GiB, no MADV_COLLAPSE, and its prealloc only takes pages already reserved.
++        let gib = c.memory_mib % 1024 == 0 && ctx.gib_pages >= c.memory_mib / 1024;
+         let backend = format!(
+-            "memory-backend-memfd,id=ram,size={mem},share=on,prealloc=on,prealloc-threads={}",
++            "memory-backend-memfd,id=ram,size={mem},share=on,{}prealloc=on,prealloc-threads={}",
++            if gib { "hugetlb=on,hugetlbsize=1G," } else { "" },
+             c.cpus
+         );
+         push(&["-object", &backend]);
+@@ -863,6 +868,7 @@
+                 input: true,
+             },
+             nested_vmx: false,
++            gib_pages: 0,
+             avx512_xstate: false,
+             smbios_memory_type: true,
+             screen: true,
+@@ -1753,6 +1759,26 @@
+         assert!(has(&a, &["-device", "ide-hd,bus=sata.4,drive=installer"]));
+     }
+ 
++    /// Guest RAM goes on the host's 1 GiB huge pages where enough are free for all of it, and
++    /// stays on shmem otherwise.
++    #[test]
++    fn guest_ram_takes_the_hosts_gib_pages_where_they_hold_all_of_it() {
++        let vm = q35_vm(); // 12 GiB
++        let backend = |pages| {
++            let mut c = ctx(linux());
++            c.gib_pages = pages;
++            let a = invocation(&vm, &c).unwrap().args;
++            a[a.iter().position(|x| x.starts_with("memory-backend-memfd")).unwrap()].clone()
++        };
++        assert_eq!(
++            backend(12),
++            "memory-backend-memfd,id=ram,size=12288M,share=on,hugetlb=on,hugetlbsize=1G,\
++             prealloc=on,prealloc-threads=6"
++        );
++        assert!(!backend(11).contains("hugetlb"), "{}", backend(11));
++        assert!(!backend(0).contains("hugetlb"));
++    }
++
+     /// A disk moved to virtio is a virtio-blk device of its own, off the AHCI controller, with
+     /// SATA's drive options.
+     #[test]

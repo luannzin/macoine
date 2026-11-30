@@ -4,4 +4,5 @@
 reims-vgpu  reims-ctl-small-page-mode.patch
 reims-vgpu  reims-ctl-virtio-discard-iothread.patch
 reims-vgpu  reims-ctl-linux-disk-io-uring.patch
+reims-vgpu  reims-ctl-gib-pages.patch
 vendor/qemu qemu-small-page-mode.patch

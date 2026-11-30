@@ -43,6 +43,34 @@ Install macOS in the VM's window: Disk Utility, View → Show All Devices, erase
 **QEMU NVMe Ctrl Media** as APFS (GUID), then Reinstall macOS. Afterwards
 `./macoine ctl eject mac`.
 
+## The macOS entry
+
+```sh
+sudo apt install sway
+./macoine mode install     # one sudo prompt: "macOS (macoine)" joins the boot menu
+./macoine mode boot        # restart into macOS once (or pick it in the menu)
+./macoine mode status
+./macoine mode remove      # one sudo prompt: the boot menu is Linux's alone again
+```
+
+The entry boots the same kernel into a Linux that runs nothing but the VM:
+
+- **RAM**: all but 6 GiB of it goes to macOS, on 1 GiB pages set aside at boot (`hugepages=`),
+  so the guest's memory costs one TLB entry a GiB and starts with no huge-page merging.
+- **CPU**: every core but the first two is taken away from Linux's scheduler (`isolcpus`,
+  `nohz_full`, `rcu_nocbs`) and each vCPU is pinned to one of their threads; Linux, QEMU's GPU
+  and disk threads keep the first two cores.
+- **GPU**: no desktop, no compositing: sway shows macOS's displays full screen, one per screen
+  (display *i* on screen *i*), and the iGPU runs at its top clocks.
+- The VM's RAM never goes to swap or zram, and its CPU time comes first.
+- Shutting macOS down powers the PC off. **Ctrl+Alt+Shift+Backspace** restarts it, into Linux.
+
+Linux's own entry is untouched and stays the default; the menu shows for 5 seconds. `install`
+writes three files (`/etc/grub.d/42_macoine`, `/etc/systemd/system/macoine.target`,
+`/etc/systemd/system/macoine-session.service`), sets the VM's RAM, vCPUs and borderless windows
+through `reims-ctl set`, and copies `macoine` to `~/.local/bin`; `remove` deletes the three files.
+The VM runs in the entry only: its RAM there is more than a desktop session leaves free.
+
 ## Speed
 
 - The disk: `./macoine ctl set mac --disk-controller virtio` (after `eject`) puts it on virtio-blk

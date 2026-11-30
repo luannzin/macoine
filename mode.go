@@ -1,5 +1,504 @@
 package main
 
-import "errors"
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
 
-func mode(args []string) error { return errors.New("mode: not built yet") }
+// The macOS entry: a GRUB entry that boots Linux into macoine.target, whose
+// session runs sway with nothing in it but the VM, full screen on every screen.
+// Its command line sets the VM's RAM aside as 1 GiB pages and its CPUs apart
+// from Linux's scheduler. Linux's own entry stays the default.
+const (
+	entryID     = "macoine-macos"
+	grubFile    = "/etc/grub.d/42_macoine"
+	targetFile  = "/etc/systemd/system/macoine.target"
+	sessionFile = "/etc/systemd/system/macoine-session.service"
+	// hostKeepGiB stays with Linux in the macOS entry: the kernel, sway, QEMU
+	// itself and the GPU memory the guest's work takes on the host (an iGPU's
+	// comes out of RAM).
+	hostKeepGiB = 6
+)
+
+func mode(args []string) error {
+	sub := ""
+	if len(args) > 0 {
+		sub, args = args[0], args[1:]
+	}
+	switch sub {
+	case "install":
+		return modeInstall(args)
+	case "remove":
+		return sudoSelf("system-remove")
+	case "boot":
+		return sudoSelf("system-boot")
+	case "status":
+		return modeStatus()
+	case "run": // the entry's session runs this
+		return modeRun(args)
+	case "system-install", "system-remove", "system-boot": // as root, through sudo
+		if os.Geteuid() != 0 {
+			return fmt.Errorf("mode %s runs as root (macoine mode %s runs it through sudo)", sub, strings.TrimPrefix(sub, "system-"))
+		}
+		switch sub {
+		case "system-install":
+			return systemInstall(args)
+		case "system-remove":
+			return systemRemove()
+		}
+		return systemBoot()
+	}
+	return errors.New("mode: install, boot, status or remove")
+}
+
+// plan is what the macOS entry gives the VM on this host.
+type plan struct {
+	MemGiB int   // guest RAM, all on 1 GiB pages Linux sets aside at boot
+	CPUs   []int // host CPUs only the vCPUs run on: all but the first two cores
+}
+
+func makePlan(memGiB float64, cores [][]int) plan {
+	p := plan{MemGiB: max(int(memGiB)-hostKeepGiB, 4)}
+	if len(cores) >= 4 {
+		for _, c := range cores[2:] {
+			p.CPUs = append(p.CPUs, c...)
+		}
+	}
+	return p
+}
+
+func (p plan) vcpus() int {
+	if len(p.CPUs) > 0 {
+		return len(p.CPUs)
+	}
+	return max(runtime.NumCPU()-2, 2)
+}
+
+// kernelArgs are the macOS entry's additions to Linux's own command line.
+func (p plan) kernelArgs() string {
+	a := []string{"systemd.unit=macoine.target", "hugepagesz=1G", fmt.Sprintf("hugepages=%d", p.MemGiB)}
+	if l := cpuList(p.CPUs); l != "" {
+		a = append(a, "isolcpus=domain,managed_irq,"+l, "nohz_full="+l, "rcu_nocbs="+l)
+	}
+	return strings.Join(a, " ")
+}
+
+func modeInstall(args []string) error {
+	vm, err := pickVM(args)
+	if err != nil {
+		return err
+	}
+	for _, problem := range []string{kvmProblem(), tscProblem()} {
+		if problem != "" {
+			return errors.New(problem)
+		}
+	}
+	if newestKernel(7, 2) == "" {
+		return errors.New("the macOS entry needs Linux 7.2 or later in /boot (Ubuntu 26.04: sudo apt install linux-oem-26.04b)")
+	}
+	if _, err := exec.LookPath("sway"); err != nil {
+		return errors.New("the macOS entry's session is sway: sudo apt install sway")
+	}
+	p := makePlan(memTotalGiB(), cores())
+	home, _ := os.UserHomeDir()
+	bin := filepath.Join(home, ".local", "bin", "macoine")
+	if err := copySelf(bin); err != nil {
+		return err
+	}
+	conf := filepath.Join(home, ".config", "macoine", "sway.conf")
+	if err := os.MkdirAll(filepath.Dir(conf), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(conf, []byte(swayConf(bin, vm, screens())), 0o644); err != nil {
+		return err
+	}
+	if err := ctl("set", vm, "--memory", fmt.Sprintf("%dG", p.MemGiB), "--cpus", strconv.Itoa(p.vcpus()), "--borderless", "true"); err != nil {
+		return err
+	}
+	u, err := user.Current()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("\nmacOS entry for %s: %d GiB on 1 GiB pages, %d vCPUs on host CPUs %s; Linux keeps the rest.\n"+
+		"Kernel command line: %s\nsudo now writes %s, %s and %s, then runs update-grub.\n\n",
+		vm, p.MemGiB, p.vcpus(), or(cpuList(p.CPUs), "shared"), p.kernelArgs(), grubFile, targetFile, sessionFile)
+	return run("sudo", bin, "mode", "system-install", u.Username, conf, p.kernelArgs())
+}
+
+// pickVM is the VM named in args, else the only one there is.
+func pickVM(args []string) (string, error) {
+	if len(args) > 0 {
+		return args[0], nil
+	}
+	dirs, _ := filepath.Glob(filepath.Join(dataRoot(), "data", "reims-ctl", "vms", "*"))
+	if len(dirs) != 1 {
+		return "", fmt.Errorf("name the VM: macoine mode install VM (there are %d)", len(dirs))
+	}
+	return filepath.Base(dirs[0]), nil
+}
+
+// copySelf puts this binary where the entry's session finds it.
+func copySelf(dst string) error {
+	self, err := os.Executable()
+	if err != nil || self == dst {
+		return err
+	}
+	b, err := os.ReadFile(self)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(dst+".new", b, 0o755); err != nil {
+		return err
+	}
+	return os.Rename(dst+".new", dst)
+}
+
+func systemInstall(args []string) error {
+	if len(args) != 3 {
+		return errors.New("mode system-install USER SWAY_CONF KERNEL_ARGS")
+	}
+	files := []struct {
+		path, text string
+		perm       os.FileMode
+	}{
+		{grubFile, grubScript(args[2]), 0o755},
+		{targetFile, targetUnit, 0o644},
+		{sessionFile, sessionUnit(args[0], args[1]), 0o644},
+	}
+	for _, f := range files {
+		if err := os.WriteFile(f.path, []byte(f.text), f.perm); err != nil {
+			return err
+		}
+	}
+	if err := run("systemctl", "daemon-reload"); err != nil {
+		return err
+	}
+	if err := run("update-grub"); err != nil {
+		return err
+	}
+	fmt.Println("\nInstalled. The boot menu now shows \"macOS (macoine)\"; macoine mode boot restarts into it once.\n" +
+		"macoine mode remove takes it out again.")
+	return nil
+}
+
+func systemRemove() error {
+	for _, f := range []string{grubFile, targetFile, sessionFile} {
+		if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if err := run("systemctl", "daemon-reload"); err != nil {
+		return err
+	}
+	if err := run("update-grub"); err != nil {
+		return err
+	}
+	fmt.Println("\nRemoved: the boot menu is Linux's alone again. The VM keeps its settings (macoine ctl set changes them).")
+	return nil
+}
+
+func systemBoot() error {
+	if _, err := os.Stat(grubFile); err != nil {
+		return errors.New("no macOS entry: macoine mode install first")
+	}
+	if err := run("grub-reboot", entryID); err != nil {
+		return err
+	}
+	return run("systemctl", "reboot")
+}
+
+func modeStatus() error {
+	b, err := os.ReadFile(grubFile)
+	if err != nil {
+		fmt.Println("macOS entry: not installed (macoine mode install)")
+	} else {
+		args := ""
+		for _, l := range strings.Split(string(b), "\n") {
+			if v, ok := strings.CutPrefix(l, "macoine_args='"); ok {
+				args = strings.TrimSuffix(v, "'")
+			}
+		}
+		fmt.Printf("macOS entry: installed (%s)\nits command line adds: %s\n", grubFile, args)
+	}
+	p := makePlan(memTotalGiB(), cores())
+	fmt.Printf("this host's plan: %d GiB, %d vCPUs on CPUs %s\n", p.MemGiB, p.vcpus(), or(cpuList(p.CPUs), "shared"))
+	cmdline, _ := os.ReadFile("/proc/cmdline")
+	if strings.Contains(string(cmdline), "systemd.unit=macoine.target") {
+		iso, _ := os.ReadFile("/sys/devices/system/cpu/isolated")
+		fmt.Printf("running in the macOS entry: %d free 1 GiB pages, isolated CPUs %s\n", freeGiBPages(), strings.TrimSpace(string(iso)))
+	}
+	return nil
+}
+
+func freeGiBPages() int {
+	b, _ := os.ReadFile("/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages")
+	n, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	return n
+}
+
+// modeRun is the entry's session: start the VM on a display per screen, pin
+// its vCPUs to the isolated CPUs, keep its RAM out of swap, and power off when
+// macOS shuts down. A failure is shown with a way back to Linux.
+func modeRun(args []string) error {
+	if len(args) != 1 {
+		return errors.New("mode run VM")
+	}
+	pid, err := startVM(args[0])
+	if err != nil {
+		_ = exec.Command("swaynag", "-t", "warning", "-m", "macOS did not start: "+err.Error(),
+			"-B", "Restart into Linux", "systemctl reboot").Run()
+		return err
+	}
+	for {
+		if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); err != nil {
+			return run("systemctl", "poweroff")
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
+func startVM(vm string) (int, error) {
+	quiet := func(args ...string) error {
+		c := ctlCommand(args...)
+		c.Stdin, c.Stdout, c.Stderr = nil, nil, nil
+		if out, err := c.CombinedOutput(); err != nil {
+			return fmt.Errorf("reims-ctl %s: %s", args[0], strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+	displays := min(max(len(screens()), 1), 4)
+	if err := quiet("set", vm, "--displays", strconv.Itoa(displays)); err != nil {
+		return 0, err
+	}
+	if err := quiet("start", vm); err != nil {
+		return 0, err
+	}
+	dir := filepath.Join(dataRoot(), "data", "reims-ctl", "vms", vm)
+	b, err := os.ReadFile(filepath.Join(dir, "qemu.pid"))
+	if err != nil {
+		return 0, err
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		return 0, err
+	}
+	b, _ = os.ReadFile("/sys/devices/system/cpu/isolated")
+	if iso := strings.TrimSpace(string(b)); iso != "" {
+		if err := pinVCPUs(filepath.Join(dir, "qmp.sock"), parseCPUList(iso)); err != nil {
+			return pid, fmt.Errorf("pinning the vCPUs: %w", err)
+		}
+	}
+	if err := protect(pid); err != nil {
+		fmt.Fprintln(os.Stderr, "macoine: VM RAM and CPU priority not set:", err)
+	}
+	return pid, nil
+}
+
+// pinVCPUs puts vCPU i on cpus[i]: under isolcpus nothing else runs there,
+// and a vCPU left unpinned would stay on Linux's housekeeping CPUs.
+func pinVCPUs(sock string, cpus []int) error {
+	threads, err := vcpuThreads(sock)
+	if err != nil {
+		return err
+	}
+	for i, tid := range threads {
+		if err := run("taskset", "-pc", strconv.Itoa(cpus[i%len(cpus)]), strconv.Itoa(tid)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// vcpuThreads asks QEMU over QMP for each vCPU's thread, by vCPU index.
+func vcpuThreads(sock string) ([]int, error) {
+	var c net.Conn
+	var err error
+	for range 20 { // QEMU opens its QMP socket as it starts
+		if c, err = net.Dial("unix", sock); err == nil {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	dec := json.NewDecoder(c)
+	var msg map[string]json.RawMessage
+	reply := func() error { // the next message that is not an event
+		for {
+			msg = nil
+			if err := dec.Decode(&msg); err != nil {
+				return err
+			}
+			if _, event := msg["event"]; !event {
+				return nil
+			}
+		}
+	}
+	if err := reply(); err != nil { // the greeting
+		return nil, err
+	}
+	for _, cmd := range []string{`{"execute":"qmp_capabilities"}`, `{"execute":"query-cpus-fast"}`} {
+		if _, err := c.Write([]byte(cmd)); err != nil {
+			return nil, err
+		}
+		if err := reply(); err != nil {
+			return nil, err
+		}
+		if e, failed := msg["error"]; failed {
+			return nil, fmt.Errorf("QMP: %s", e)
+		}
+	}
+	var cpus []struct {
+		Index  int `json:"cpu-index"`
+		Thread int `json:"thread-id"`
+	}
+	if err := json.Unmarshal(msg["return"], &cpus); err != nil {
+		return nil, err
+	}
+	sort.Slice(cpus, func(i, j int) bool { return cpus[i].Index < cpus[j].Index })
+	threads := make([]int, len(cpus))
+	for i, c := range cpus {
+		threads[i] = c.Thread
+	}
+	return threads, nil
+}
+
+// protect keeps the VM's RAM out of swap and zram and puts its CPU time before
+// the host's other work, on the systemd user scope reims-ctl starts QEMU in.
+func protect(pid int) error {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
+	if err != nil {
+		return err
+	}
+	unit := filepath.Base(strings.TrimSpace(string(b)))
+	if !strings.HasSuffix(unit, ".scope") {
+		return fmt.Errorf("QEMU runs in no systemd scope (%s)", unit)
+	}
+	return exec.Command("systemctl", "--user", "set-property", "--runtime", unit,
+		"MemorySwapMax=0", "CPUWeight=1000").Run()
+}
+
+func run(name string, args ...string) error {
+	c := exec.Command(name, args...)
+	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
+	return c.Run()
+}
+
+func sudoSelf(args ...string) error {
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	return run("sudo", append([]string{self, "mode"}, args...)...)
+}
+
+// grubScript is /etc/grub.d/42_macoine: at update-grub it adds the entry on the
+// newest kernel at 7.2 or later (older ones would need small-page mode, which
+// 1 GiB pages are not), and shows the menu, which Ubuntu hides with one OS.
+func grubScript(kernelArgs string) string {
+	return strings.NewReplacer("@ARGS@", kernelArgs, "@ID@", entryID).Replace(grubTemplate)
+}
+
+const grubTemplate = `#!/bin/sh
+# The "macOS (macoine)" boot entry. macoine mode install wrote this file;
+# macoine mode remove deletes it.
+. /usr/share/grub/grub-mkconfig_lib
+macoine_args='@ARGS@'
+kernel=
+for k in $(ls /boot/vmlinuz-* 2>/dev/null | sort -V); do
+	v=${k#/boot/vmlinuz-}
+	major=${v%%.*}
+	rest=${v#*.}
+	minor=${rest%%[!0-9]*}
+	if [ "$major" -gt 7 ] || { [ "$major" -eq 7 ] && [ "$minor" -ge 2 ]; }; then
+		if [ -e "/boot/initrd.img-$v" ]; then kernel=$k; initrd=/boot/initrd.img-$v; fi
+	fi
+done
+[ -n "$kernel" ] || exit 0
+echo "Found macOS (macoine) on $kernel" >&2
+root=${GRUB_DEVICE_UUID:+UUID=$GRUB_DEVICE_UUID}
+cat <<EOF
+menuentry 'macOS (macoine)' --class macos --id @ID@ {
+	search --no-floppy --fs-uuid --set=root ${GRUB_DEVICE_BOOT_UUID}
+	linux $(make_system_path_relative_to_its_root "$kernel") root=${root:-$GRUB_DEVICE} ro ${GRUB_CMDLINE_LINUX} ${GRUB_CMDLINE_LINUX_DEFAULT} $macoine_args
+	initrd $(make_system_path_relative_to_its_root "$initrd")
+}
+set timeout_style=menu
+if [ "\${timeout}" = 0 ]; then set timeout=5; fi
+EOF
+`
+
+const targetUnit = `[Unit]
+Description=macOS full screen (macoine)
+Requires=multi-user.target macoine-session.service
+After=multi-user.target
+Conflicts=rescue.service rescue.target
+AllowIsolate=yes
+`
+
+// sessionUnit logs user in on tty1 and runs sway there, as a display manager
+// would, with the iGPU at its top clocks while macOS runs.
+func sessionUnit(user, swayConf string) string {
+	return fmt.Sprintf(`[Unit]
+Description=macOS session (macoine)
+After=systemd-user-sessions.service plymouth-quit-wait.service getty@tty1.service
+Conflicts=getty@tty1.service
+
+[Service]
+User=%s
+PAMName=login
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+UtmpIdentifier=tty1
+UtmpMode=user
+Environment=XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway
+ExecStartPre=+-/bin/sh -c 'for f in /sys/class/drm/card*/device/power_dpm_force_performance_level; do echo high > "$$f"; done'
+ExecStart=/usr/bin/sway -c %s
+ExecStopPost=+-/bin/sh -c 'for f in /sys/class/drm/card*/device/power_dpm_force_performance_level; do echo auto > "$$f"; done'
+`, user, swayConf)
+}
+
+// swayConf puts display i full screen on screen i (reims-vgpu titles display 0
+// "Reims vGPU", display i "Reims vGPU (port i)") and starts the VM.
+func swayConf(bin, vm string, screens []string) string {
+	var b strings.Builder
+	b.WriteString(`# The macOS entry's session: macOS full screen on every screen, nothing else.
+# macoine mode install wrote this file.
+default_border none
+default_floating_border none
+output * bg #000000 solid_color
+# Emergency exit: restart, into Linux (the boot menu's default).
+bindsym --locked Ctrl+Alt+Shift+BackSpace exec systemctl reboot
+`)
+	for i, s := range screens {
+		title := "^Reims vGPU( —.*)?$"
+		if i > 0 {
+			title = fmt.Sprintf("^Reims vGPU .port %d.", i)
+		}
+		fmt.Fprintf(&b, "for_window [title=\"%s\"] move to output %s, fullscreen enable\n", title, s)
+	}
+	fmt.Fprintf(&b, "exec %s mode run %s\n", bin, vm)
+	return b.String()
+}
