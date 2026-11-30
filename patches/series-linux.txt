@@ -3,4 +3,5 @@
 # the upstream repository root, "vendor/qemu" its QEMU submodule).
 # scripts/build-runtime-linux.sh reads this file.
 reims-vgpu  reims-ctl-small-page-mode.patch
+reims-vgpu  reims-ctl-virtio-discard-iothread.patch
 vendor/qemu qemu-small-page-mode.patch

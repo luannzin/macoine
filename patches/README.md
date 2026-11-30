@@ -37,6 +37,7 @@
 | Patch | Target | What it fixes | Status |
 | :--- | :--- | :--- | :--- |
 | [`reims-ctl-small-page-mode.patch`](reims-ctl-small-page-mode.patch) | `reims-vgpu` (`crates/reims-ctl/src/runtime.rs`, `cli.rs`) | `reims-ctl` refuses every Linux below 7.2. The bug behind that floor (issue 185, kernel `5bf888673e0d`) needs guest RAM in large folios: with 4 KiB pages every udmabuf folio offset is 0. Below 7.2 it now starts a VM in small-page mode where every `shmem_enabled` is `never`/`deny` (Ubuntu's default), keeps 6.13 (KVM's floor), and `doctor` names the mode | Unit tests pass; to propose upstream |
+| [`reims-ctl-virtio-discard-iothread.patch`](reims-ctl-virtio-discard-iothread.patch) | `reims-vgpu` (`crates/reims-ctl/src/qemu.rs`) | Shared with `series.txt`: the virtio system disk gets TRIM and its own I/O thread (measurements below, §7) | Applies on `3731afd9` with the small-page patch |
 | [`qemu-small-page-mode.patch`](qemu-small-page-mode.patch) | `vendor/qemu` (`backends/hostmem.c`, `hw/display/reims-graphics-pci.c`, `util/cutils.c`) | Below 7.2 the memory backend skips `MADV_COLLAPSE` (which ignores the THP settings), and the device's realize accepts 6.13+ when shmem's THP is off and no RAM block is on hugetlbfs, with a warning | Built; to propose upstream |
 
 ---

@@ -8,7 +8,8 @@
 #
 # Sources and builds go to runtime/ (which .gitignore leaves out); the output
 # is runtime/out/reims-runtime-linux-x64-<id>.tar.zst and its .sha256
-# sidecar, <id> being the upstream short commit plus "-linux". Install it with
+# sidecar, <id> being the upstream short commit, "-linux-" and a hash of the
+# patch set. Install it with
 # `macoine runtime install <archive>`.
 #
 # Needs the build packages of upstream's scripts/install-ctl.sh (its apt_pkgs),
@@ -94,12 +95,13 @@ say "reims-ctl"
 say "reims-util"
 (cd "$UTIL" && cargo "+$TOOLCHAIN" build --release)
 
-# 4. Stage and pack.
+# 4. Stage and pack. The id names the patch set too, so a new queue installs
+#    beside the old runtime instead of over it (a running VM may use that one).
 # ponytail: the binaries link this host's system libraries (glib, pixman,
 # slirp, spice, gtk, ...), so the archive runs on this distro release alone.
 # A portable build bundles them under lib/ with an $ORIGIN rpath, leaving
 # glibc, libvulkan.so.1 and the GPU driver stack to the host.
-ID="${REIMS_VGPU_REV:0:7}-linux"
+ID="${REIMS_VGPU_REV:0:7}-linux-$(cat "${PATCH_FILES[@]}" | sha256sum | cut -c1-6)"
 NAME=reims-runtime-$ID
 STAGE=$BUILD/stage/$NAME
 rm -rf "$BUILD/stage"

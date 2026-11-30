@@ -51,3 +51,25 @@ build/bin/macoine                            # the window
 ```
 
 `REIMS_GO_DATA_ROOT` picks the data folder (VMs, runtimes, downloads).
+
+## Speed
+
+With the VM stopped:
+
+- **Huge pages**: boot Linux 7.2 or later (on Ubuntu 26.04, `sudo apt install linux-oem-26.04b`
+  gives Canonical's signed 7.3). Nothing else to set: `doctor` drops "small-page mode".
+- **CPUs and RAM**: `macoine vm set --cpus 12 --memory 16G <vm>` on an 8-core/16-thread host leaves
+  the host 4 threads for the GPU work QEMU does for the guest. Guest RAM is allocated in full when
+  the VM starts, so give it what it needs, not all you have.
+- **Disk**: `macoine vm set --disk-controller virtio <vm>` (after `macoine vm eject <vm>`) moves
+  the system disk to virtio-blk on its own I/O thread with TRIM, faster than NVMe in Reims-Go's
+  measurements (patches/README.md).
+- A fresh install indexes for a while (Spotlight, Photos): apps open faster once it is done.
+
+## Displays
+
+- `macoine vm set --displays 2 <vm>`: macOS gets two displays, each in its own window; display
+  *i* opens on host screen *i*. Drag a window to another screen at any time.
+- `--borderless true`: each window fills its screen, like a native full-screen Mac.
+
+The same settings are in the window's VM settings (Compute, Display, Storage).

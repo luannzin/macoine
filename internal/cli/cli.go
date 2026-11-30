@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"strconv"
 	"strings"
 
 	"github.com/Nwflower/reims-go/internal/config"
@@ -515,6 +516,9 @@ func cmdVM(cfg *config.Config, loc i18n.Locale, args []string, viaWindow bool) e
 		res := fs.String("resolution", "", "Window resolution WIDTHxHEIGHT")
 		audioBackend := fs.String("audio-backend", "", "Audio backend (auto, dsound, none, wav)")
 		guestLang := fs.String("guest-lang", "", "macOS boot/recovery language prev-lang:kbd (e.g. zh-Hans:0, en-US:0)")
+		displays := fs.Int("displays", 0, "Guest displays, 1 to 4; display i opens on host screen i")
+		diskController := fs.String("disk-controller", "", "System disk controller: nvme, virtio or ahci (eject the installer first)")
+		borderless := fs.String("borderless", "", "true: borderless windows that fill their screens; false: normal windows")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -522,13 +526,22 @@ func cmdVM(cfg *config.Config, loc i18n.Locale, args []string, viaWindow bool) e
 			return fmt.Errorf("usage: reims-go vm set [flags] <name>")
 		}
 		setOpts := reims.SetOpts{
-			Name:         fs.Arg(0),
-			CPUs:         *cpus,
-			Memory:       *mem,
-			GPU:          *gpu,
-			Resolution:   *res,
-			AudioBackend: strings.TrimSpace(*audioBackend),
-			GuestLang:    strings.TrimSpace(*guestLang),
+			Name:           fs.Arg(0),
+			CPUs:           *cpus,
+			Memory:         *mem,
+			GPU:            *gpu,
+			Resolution:     *res,
+			AudioBackend:   strings.TrimSpace(*audioBackend),
+			GuestLang:      strings.TrimSpace(*guestLang),
+			Displays:       *displays,
+			DiskController: strings.TrimSpace(*diskController),
+		}
+		if *borderless != "" {
+			b, err := strconv.ParseBool(*borderless)
+			if err != nil {
+				return fmt.Errorf("--borderless: %w", err)
+			}
+			setOpts.Borderless = &b
 		}
 		if reims.HasCtlSetChanges(setOpts) {
 			if err := client.Set(ctx, setOpts, os.Stdout, os.Stderr); err != nil {
