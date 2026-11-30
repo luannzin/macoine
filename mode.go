@@ -10,6 +10,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,11 +26,24 @@ const (
 	grubFile    = "/etc/grub.d/42_macoine"
 	targetFile  = "/etc/systemd/system/macoine.target"
 	sessionFile = "/etc/systemd/system/macoine-session.service"
+	gibPages    = "/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages"
 	// hostKeepGiB stays with Linux in the macOS entry: the kernel, sway, QEMU
-	// itself and the GPU memory the guest's work takes on the host (an iGPU's
-	// comes out of RAM).
-	hostKeepGiB = 6
+	// beside the guest's RAM (about 0.2 GiB measured), and the GPU memory the
+	// guest's work spills out of an iGPU's carve-out into RAM.
+	hostKeepGiB = 4
 )
+
+// entryMasks are units the macOS entry keeps from starting (systemd.mask= on
+// its command line, for that boot alone): timers' jobs and snap refreshes
+// would take the two cores Linux keeps, containers its RAM, systemd-oomd kills
+// the VM's scope under memory pressure, and power daemons put the CPUs back on
+// a saving setting.
+var entryMasks = []string{
+	"timers.target", "anacron.service", "snapd.service", "snapd.socket",
+	"docker.service", "docker.socket", "containerd.service",
+	"systemd-oomd.service", "systemd-oomd.socket",
+	"auto-cpufreq.service", "power-profiles-daemon.service", "tlp.service",
+}
 
 func mode(args []string) error {
 	sub := ""
@@ -65,13 +79,15 @@ func mode(args []string) error {
 // plan is what the macOS entry gives the VM on this host.
 type plan struct {
 	MemGiB  int   // guest RAM, all on 1 GiB pages Linux sets aside at boot
-	CPUs    []int // host CPUs only the vCPUs run on: all but the first two cores
+	Host    []int // CPUs Linux keeps: the first two cores
+	CPUs    []int // host CPUs only the vCPUs run on: all the other cores
 	Threads int   // threads a core among them (2 with SMT), 0 where they differ
 }
 
 func makePlan(memGiB float64, cores [][]int) plan {
 	p := plan{MemGiB: max(int(memGiB)-hostKeepGiB, 4)}
 	if len(cores) >= 4 {
+		p.Host = slices.Concat(cores[:2]...)
 		p.Threads = len(cores[2])
 		for _, c := range cores[2:] {
 			p.CPUs = append(p.CPUs, c...)
@@ -102,11 +118,17 @@ func (p plan) vcpus() int {
 	return max(runtime.NumCPU()-2, 2)
 }
 
-// kernelArgs are the macOS entry's additions to Linux's own command line.
+// kernelArgs are the macOS entry's additions to Linux's own command line (its
+// GRUB script leaves out Linux's crashkernel=, whose RAM goes to macOS too).
+// Devices' interrupts go to Linux's CPUs (irqaffinity): left to the default,
+// they land on any CPU, the vCPUs' among them.
 func (p plan) kernelArgs() string {
 	a := []string{"systemd.unit=macoine.target", "hugepagesz=1G", fmt.Sprintf("hugepages=%d", p.MemGiB)}
 	if l := cpuList(p.CPUs); l != "" {
-		a = append(a, "isolcpus=domain,managed_irq,"+l, "nohz_full="+l, "rcu_nocbs="+l)
+		a = append(a, "isolcpus=domain,managed_irq,"+l, "nohz_full="+l, "rcu_nocbs="+l, "irqaffinity="+cpuList(p.Host))
+	}
+	for _, u := range entryMasks {
+		a = append(a, "systemd.mask="+u)
 	}
 	return strings.Join(a, " ")
 }
@@ -148,8 +170,7 @@ func modeInstall(args []string) error {
 	if err := os.WriteFile(conf, []byte(swayConf(bin, vm, screens())), 0o644); err != nil {
 		return err
 	}
-	if err := ctl("set", vm, "--memory", fmt.Sprintf("%dG", p.MemGiB), "--cpus", strconv.Itoa(p.vcpus()),
-		"--borderless", "true", "--extra-args", p.smp()); err != nil {
+	if err := ctlQuiet("show", vm); err != nil { // the entry sets the VM up as it starts it
 		return err
 	}
 	u, err := user.Current()
@@ -264,10 +285,10 @@ func modeStatus() error {
 	fmt.Printf("this host's plan: %d GiB, %d vCPUs on CPUs %s\n", p.MemGiB, p.vcpus(), or(cpuList(p.CPUs), "shared"))
 	cmdline, _ := os.ReadFile("/proc/cmdline")
 	if strings.Contains(string(cmdline), "systemd.unit=macoine.target") {
-		// What Linux has left beside the VM: the margin hostKeepGiB guesses.
+		// What Linux has left beside the VM, against the margin hostKeepGiB keeps.
 		fmt.Printf("running in the macOS entry: isolated CPUs %s, free 1 GiB pages %s, "+
 			"MemAvailable %.1f GiB, GPU memory in use %.1f GiB\n",
-			readTrim("/sys/devices/system/cpu/isolated"), readTrim("/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages"),
+			readTrim("/sys/devices/system/cpu/isolated"), readTrim(gibPages),
 			memInfoGiB("MemAvailable:"), gttUsedGiB())
 	}
 	return nil
@@ -310,20 +331,34 @@ func modeRun(args []string) error {
 	}
 }
 
+// startVM sets the VM up for the entry and starts it: its RAM is the 1 GiB
+// pages Linux set aside at boot, its vCPUs pinned to the isolated CPUs, sibling
+// threads as the guest's topology has them, and a borderless window per screen
+// (and a window at all: a headless start may have left REIMS_VGPU_WINDOW=0).
+// The settings stay; macoine start puts a desktop's back.
 func startVM(vm string) (int, error) {
-	quiet := func(args ...string) error {
-		c := ctlCommand(args...)
-		c.Stdin, c.Stdout, c.Stderr = nil, nil, nil
-		if out, err := c.CombinedOutput(); err != nil {
-			return fmt.Errorf("reims-ctl %s: %s", args[0], strings.TrimSpace(string(out)))
+	pages, _ := strconv.Atoi(readTrim(gibPages))
+	if pages < 4 {
+		return 0, fmt.Errorf("Linux set aside %d 1 GiB pages for macOS, not the entry's hugepages=", pages)
+	}
+	p := makePlan(memInfoGiB("MemTotal:"), cores())
+	// The isolated CPUs are the plan's where the entry boots the host it was
+	// installed on; elsewhere (SMT turned off since) the vCPUs still go on
+	// them, in their order, with reims-ctl's flat topology.
+	iso, pin, extra := readTrim("/sys/devices/system/cpu/isolated"), p.CPUs, p.smp()
+	if iso != cpuList(p.CPUs) {
+		pin, extra = nil, ""
+		if iso != "" {
+			pin = parseCPUList(iso)
 		}
-		return nil
 	}
 	displays := min(max(len(screens()), 1), 4)
-	if err := quiet("set", vm, "--displays", strconv.Itoa(displays)); err != nil {
+	if err := ctlQuiet("set", vm, "--memory", fmt.Sprintf("%dG", pages), "--cpus", strconv.Itoa(or(len(pin), p.vcpus())),
+		"--displays", strconv.Itoa(displays), "--borderless", "true", "--extra-args", extra,
+		"--env", "REIMS_VGPU_WINDOW="); err != nil {
 		return 0, err
 	}
-	if err := quiet("start", vm); err != nil {
+	if err := ctlQuiet("start", vm); err != nil {
 		return 0, err
 	}
 	dir := filepath.Join(dataRoot(), "data", "reims-ctl", "vms", vm)
@@ -335,9 +370,8 @@ func startVM(vm string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	b, _ = os.ReadFile("/sys/devices/system/cpu/isolated")
-	if iso := strings.TrimSpace(string(b)); iso != "" {
-		if err := pinVCPUs(filepath.Join(dir, "qmp.sock"), parseCPUList(iso)); err != nil {
+	if len(pin) > 0 {
+		if err := pinVCPUs(filepath.Join(dir, "qmp.sock"), pin); err != nil {
 			return pid, fmt.Errorf("pinning the vCPUs: %w", err)
 		}
 	}
@@ -450,7 +484,8 @@ func sudoSelf(args ...string) error {
 
 // grubScript is /etc/grub.d/42_macoine: at update-grub it adds the entry on the
 // newest kernel at 7.2 or later (older ones would need small-page mode, which
-// 1 GiB pages are not), and shows the menu, which Ubuntu hides with one OS.
+// 1 GiB pages are not), with Linux's own arguments but crashkernel=, and shows
+// the menu, which Ubuntu hides with one OS.
 func grubScript(kernelArgs string) string {
 	return strings.NewReplacer("@ARGS@", kernelArgs, "@ID@", entryID).Replace(grubTemplate)
 }
@@ -460,6 +495,13 @@ const grubTemplate = `#!/bin/sh
 # macoine mode remove deletes it.
 . /usr/share/grub/grub-mkconfig_lib
 macoine_args='@ARGS@'
+# Linux's arguments, less the RAM its crash kernel would hold (kdump's).
+set -f
+linux_args=
+for a in ${GRUB_CMDLINE_LINUX} ${GRUB_CMDLINE_LINUX_DEFAULT}; do
+	case $a in crashkernel=*) ;; *) linux_args="$linux_args $a" ;; esac
+done
+set +f
 kernel=
 for k in $(ls /boot/vmlinuz-* 2>/dev/null | sort -V); do
 	v=${k#/boot/vmlinuz-}
@@ -476,7 +518,7 @@ root=${GRUB_DEVICE_UUID:+UUID=$GRUB_DEVICE_UUID}
 cat <<EOF
 menuentry 'macOS (macoine)' --class macos --id @ID@ {
 	search --no-floppy --fs-uuid --set=root ${GRUB_DEVICE_BOOT_UUID}
-	linux $(make_system_path_relative_to_its_root "$kernel") root=${root:-$GRUB_DEVICE} ro ${GRUB_CMDLINE_LINUX} ${GRUB_CMDLINE_LINUX_DEFAULT} $macoine_args
+	linux $(make_system_path_relative_to_its_root "$kernel") root=${root:-$GRUB_DEVICE} ro${linux_args} $macoine_args
 	initrd $(make_system_path_relative_to_its_root "$initrd")
 }
 set timeout_style=menu
@@ -493,9 +535,12 @@ AllowIsolate=yes
 `
 
 // sessionUnit logs user in on tty1 and runs sway there, as a display manager
-// would. First, as root: the GPU at its top clocks and the CPUs on the
-// performance governor and energy preference. Nothing puts them back: the
-// entry always ends in a power-off or a restart.
+// would. First, as root: the CPUs on the performance governor and energy
+// preference, and the GPU on its full-screen 3D profile, which raises its
+// clocks fast and still lowers them idle (a GPU pinned at its top clocks takes
+// an APU's power from its CPU cores). Nothing puts them back: the entry always
+// ends in a power-off or a restart. The kernel's OOM killer takes other
+// processes before sway and the VM it starts.
 func sessionUnit(user, swayConf string) string {
 	return fmt.Sprintf(`[Unit]
 Description=macOS session (macoine)
@@ -515,7 +560,9 @@ StandardError=journal
 UtmpIdentifier=tty1
 UtmpMode=user
 Environment=XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway
-ExecStartPre=+-/bin/sh -c 'for f in /sys/class/drm/card*/device/power_dpm_force_performance_level; do echo high > "$$f"; done; for p in /sys/devices/system/cpu/cpufreq/policy*; do echo performance > "$$p/energy_performance_preference"; echo performance > "$$p/scaling_governor"; done 2>/dev/null'
+OOMScoreAdjust=-500
+ExecStartPre=+-/bin/sh -c 'for p in /sys/devices/system/cpu/cpufreq/policy*; do echo performance > "$$p/scaling_governor"; echo performance > "$$p/energy_performance_preference"; done 2>/dev/null'
+ExecStartPre=+-/bin/sh -c 'for d in /sys/class/drm/card*/device; do [ -e "$$d/pp_power_profile_mode" ] || continue; echo manual > "$$d/power_dpm_force_performance_level" && echo 1 > "$$d/pp_power_profile_mode" || echo auto > "$$d/power_dpm_force_performance_level"; done 2>/dev/null'
 ExecStart=/usr/bin/sway -c %s
 `, user, swayConf)
 }

@@ -15,12 +15,13 @@ func TestPlanOfAnEightCoreLaptop(t *testing.T) {
 		cs = append(cs, []int{2 * k, 2*k + 1})
 	}
 	p := makePlan(28083064.0/(1<<20), cs)
-	if p.MemGiB != 20 || p.vcpus() != 12 || cpuList(p.CPUs) != "4-15" {
+	if p.MemGiB != 22 || p.vcpus() != 12 || cpuList(p.CPUs) != "4-15" || cpuList(p.Host) != "0-3" {
 		t.Fatalf("plan = %+v, vcpus %d", p, p.vcpus())
 	}
-	want := "systemd.unit=macoine.target hugepagesz=1G hugepages=20 " +
-		"isolcpus=domain,managed_irq,4-15 nohz_full=4-15 rcu_nocbs=4-15"
-	if got := p.kernelArgs(); got != want {
+	want := "systemd.unit=macoine.target hugepagesz=1G hugepages=22 " +
+		"isolcpus=domain,managed_irq,4-15 nohz_full=4-15 rcu_nocbs=4-15 irqaffinity=0-3 " +
+		"systemd.mask=timers.target systemd.mask=anacron.service"
+	if got := p.kernelArgs(); !strings.HasPrefix(got, want) || !strings.Contains(got, " systemd.mask=systemd-oomd.service ") {
 		t.Fatalf("kernelArgs = %q", got)
 	}
 	// The pinned CPUs 4-15 are six cores of two threads: the guest sees as much.
@@ -45,18 +46,28 @@ func TestGrubScriptMakesAValidEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := exec.Command("sh", script)
+	// Ubuntu's kdump-tools adds crashkernel=, which the entry leaves out; a
+	// glob character stays as it is, beside a file it would match.
+	c.Dir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(c.Dir, "acpi_osi=x"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	c.Env = append(os.Environ(), "GRUB_DEVICE_UUID=1111", "GRUB_DEVICE_BOOT_UUID=1111",
-		"GRUB_CMDLINE_LINUX_DEFAULT=quiet splash")
+		"GRUB_CMDLINE_LINUX=acpi_osi=* ", "GRUB_CMDLINE_LINUX_DEFAULT=quiet splash crashkernel=2G-4G:320M,4G-32G:512M tsc=nowatchdog")
 	out, err := c.Output()
 	if err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
 	entry := string(out)
-	for _, s := range []string{"--id macoine-macos", "root=UUID=1111 ro", "quiet splash systemd.unit=macoine.target hugepages=20",
+	for _, s := range []string{"--id macoine-macos",
+		"root=UUID=1111 ro acpi_osi=* quiet splash tsc=nowatchdog systemd.unit=macoine.target hugepages=20\n",
 		"vmlinuz-", "initrd ", "set timeout_style=menu", "${timeout}"} {
 		if !strings.Contains(entry, s) {
 			t.Errorf("entry lacks %q:\n%s", s, entry)
 		}
+	}
+	if strings.Contains(entry, "crashkernel") {
+		t.Errorf("entry keeps crashkernel=:\n%s", entry)
 	}
 	check := exec.Command("grub-script-check")
 	check.Stdin = strings.NewReader(entry)
@@ -67,8 +78,8 @@ func TestGrubScriptMakesAValidEntry(t *testing.T) {
 
 func TestSessionAndSway(t *testing.T) {
 	u := sessionUnit("luan", "/home/luan/.config/macoine/sway.conf")
-	for _, s := range []string{"User=luan\n", "PAMName=login\n", "TTYPath=/dev/tty1\n",
-		`echo high > "$$f"`, `echo performance > "$$p/energy_performance_preference"`,
+	for _, s := range []string{"User=luan\n", "PAMName=login\n", "TTYPath=/dev/tty1\n", "OOMScoreAdjust=-500\n",
+		`echo performance > "$$p/scaling_governor"`, `echo 1 > "$$d/pp_power_profile_mode"`,
 		"ExecStart=/usr/bin/sway -c /home/luan/.config/macoine/sway.conf\n"} {
 		if !strings.Contains(u, s) {
 			t.Errorf("session unit lacks %q", s)

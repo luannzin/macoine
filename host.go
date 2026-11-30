@@ -29,8 +29,10 @@ func doctor() error {
 	return ctl("doctor")
 }
 
-func or(a, b string) string {
-	if a != "" {
+// or is a, else (where a is its type's zero) b.
+func or[T comparable](a, b T) T {
+	var zero T
+	if a != zero {
 		return a
 	}
 	return b
@@ -107,8 +109,9 @@ func parseCPUList(s string) []int {
 	return out
 }
 
-// cpuList writes sorted CPUs in the kernel's format, runs as ranges.
+// cpuList writes CPUs in the kernel's format, sorted, runs as ranges.
 func cpuList(cpus []int) string {
+	cpus = slices.Sorted(slices.Values(cpus))
 	var parts []string
 	for i := 0; i < len(cpus); {
 		j := i

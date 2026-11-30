@@ -8,12 +8,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 )
 
 const usage = `macoine: macOS as a boot entry beside Linux
 
   macoine                 reims-ctl's interface: create, start and edit VMs
   macoine ctl ARGS...     any reims-ctl command (macoine ctl help)
+  macoine start [VM]      start the VM on this desktop, sized for one
   macoine doctor          check this host
   macoine mode install    add the "macOS" boot entry, tuned for this host
   macoine mode boot       restart into macOS once
@@ -36,6 +40,8 @@ func main() {
 		err = ctl()
 	case "ctl":
 		err = ctl(args...)
+	case "start":
+		err = start(args)
 	case "doctor":
 		err = doctor()
 	case "mode":
@@ -88,4 +94,31 @@ func ctl(args ...string) error {
 		return fmt.Errorf("no runtime in %s: build one with scripts/build-runtime-linux.sh", runtimeDir())
 	}
 	return ctlCommand(args...).Run()
+}
+
+// ctlQuiet runs reims-ctl with its output kept for an error.
+func ctlQuiet(args ...string) error {
+	c := ctlCommand(args...)
+	c.Stdin, c.Stdout, c.Stderr = nil, nil, nil
+	if out, err := c.CombinedOutput(); err != nil {
+		return fmt.Errorf("reims-ctl %s: %s", args[0], or(strings.TrimSpace(string(out)), err.Error()))
+	}
+	return nil
+}
+
+// start runs a VM on this desktop with what a desktop leaves it: 60% of the
+// RAM (QEMU takes all of it as the VM starts) and all but four CPUs, shared,
+// and none of the macOS entry's settings, which its 1 GiB pages and isolated
+// CPUs back.
+func start(args []string) error {
+	vm, err := pickVM(args)
+	if err != nil {
+		return err
+	}
+	mem := max(int(memInfoGiB("MemTotal:")*0.6), 4)
+	if err := ctlQuiet("set", vm, "--memory", fmt.Sprintf("%dG", mem), "--cpus", strconv.Itoa(max(runtime.NumCPU()-4, 2)),
+		"--extra-args", "", "--env", "REIMS_VGPU_WINDOW="); err != nil {
+		return err
+	}
+	return ctl("start", vm)
 }

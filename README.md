@@ -37,11 +37,15 @@ PATH=/usr/lib/go-1.26/bin:$PATH go build       # ./macoine
 ```sh
 ./macoine doctor                               # the host, then reims-ctl's own checks
 ./macoine ctl create mac --macos tahoe --start # a VM; or just ./macoine for reims-ctl's interface
+./macoine start mac                            # on this desktop: 60% of the RAM, all but 4 CPUs
 ```
 
 Install macOS in the VM's window: Disk Utility, View → Show All Devices, erase the ~137 GB
 **QEMU NVMe Ctrl Media** as APFS (GUID), then Reinstall macOS. Afterwards
 `./macoine ctl eject mac`.
+
+`macoine start` sizes the VM for a desktop each time, undoing the macOS entry's settings, which
+need the entry's 1 GiB pages and isolated CPUs; `macoine ctl start` starts it as last set.
 
 ## The macOS entry
 
@@ -55,23 +59,46 @@ sudo apt install sway passt brightnessctl
 
 The entry boots the same kernel into a Linux that runs nothing but the VM:
 
-- **RAM**: all but 6 GiB of it goes to macOS, on 1 GiB pages set aside at boot (`hugepages=`),
-  so the guest's memory costs one TLB entry a GiB and starts with no huge-page merging.
+- **RAM**: all but 4 GiB of it goes to macOS, on 1 GiB pages set aside at boot (`hugepages=`),
+  so the guest's memory costs one TLB entry a GiB and starts with no huge-page merging. The
+  entry drops Linux's `crashkernel=` (kdump's reserve, 512 MiB here), so Linux keeps about
+  5.3 GiB; QEMU takes about 0.2 GiB beside the guest's RAM, and an iGPU's own carve-out (4 GiB
+  here) holds most of the guest's GPU memory.
 - **CPU**: every core but the first two is taken away from Linux's scheduler (`isolcpus`,
-  `nohz_full`, `rcu_nocbs`) and each vCPU is pinned to one of their threads; Linux, QEMU's GPU
-  and disk threads keep the first two cores. macOS sees those cores as they are (6 cores of 2
-  threads here), and the CPUs run on the performance governor.
+  `nohz_full`, `rcu_nocbs`), devices' interrupts stay off them (`irqaffinity`), and each vCPU is
+  pinned to one of their threads; Linux, QEMU's GPU and disk threads keep the first two cores.
+  macOS sees those cores as they are (6 cores of 2 threads here), and the CPUs run on the
+  performance governor.
+- **Nothing else runs**: for that boot alone (`systemd.mask=` on its command line) no timers
+  (package upgrades, fstrim, indexing), snapd, Docker, systemd-oomd (which would kill the VM
+  under memory pressure) or power daemon (auto-cpufreq, power-profiles-daemon, TLP: they would
+  undo the performance governor). They are back at the next Linux boot.
 - **GPU**: no desktop, no compositing: sway shows macOS's displays full screen, one per screen
-  (display *i* on screen *i*), and the GPU runs at its top clocks.
-- **Network**: passt over vhost-user instead of QEMU's built-in SLIRP.
-- The VM's RAM never goes to swap or zram, and its CPU time comes first.
+  (display *i* on screen *i*), and the GPU runs its full-screen 3D power profile.
+- **Network**: passt instead of QEMU's built-in SLIRP: 3.2–3.4 Gbit/s host to guest here.
+- The VM's RAM never goes to swap or zram, its CPU time comes first, and the OOM killer takes
+  other processes before it.
 - Shutting macOS down powers the PC off. **Ctrl+Alt+Shift+Backspace** restarts it, into Linux.
 
 Why not 100% of the machine: the GPU work (Metal translated to Vulkan, presenting frames) runs on
 the host's CPU and memory, beside the vCPUs. The first two cores keep that work off the vCPUs, so
-frames don't wait on macOS's own load, and the 6 GiB keep the GPU memory an iGPU takes out of RAM
-from running out. `macoine mode status`, run in the entry, shows what Linux actually uses; the
-margin can shrink once that is measured.
+frames don't wait on macOS's own load. `macoine mode status`, run in the entry, shows what Linux
+actually has left.
+
+Measured and left out, on this laptop (Ryzen 7 5700U, a 15 W-class APU whose CPU and GPU share
+one power budget):
+
+- `-overcommit cpu-pm=on` (the guest's idle halts the CPU with no VM exit): the package drew
+  12.1 W against 7.75 W with 6 idle vCPUs, about 0.7 W a vCPU, which the busy cores' boost
+  would lose. KVM's halt polling covers short idles instead.
+- The GPU held at its top clocks (`power_dpm_force_performance_level=high`), for the same power
+  budget; the 3D profile raises clocks quickly under load and still lowers them idle.
+- AVIC (interrupts with no VM exit): macOS runs x2APIC under KVM, which Zen 2's AVIC can't
+  accelerate, and KVM turns its IPI half off on Zen 2 for erratum 1235.
+- A raw disk image instead of qcow2: reads matched (2 GiB uncached in 2.6–2.9 s), writes were no
+  faster.
+- passt over vhost-user: passt 2026-01-20 (Ubuntu 26.04's) dies as QEMU connects
+  (`Failed to add fd to epoll`); its socket is fast enough.
 
 ## Keys
 
@@ -84,14 +111,17 @@ match the physical one (Brazilian ABNT2, for example).
 
 Linux's own entry is untouched and stays the default; the menu shows for 5 seconds. `install`
 writes three files (`/etc/grub.d/42_macoine`, `/etc/systemd/system/macoine.target`,
-`/etc/systemd/system/macoine-session.service`), sets the VM's RAM, vCPUs and borderless windows
-through `reims-ctl set`, and copies `macoine` to `~/.local/bin`; `remove` deletes the three files.
-The VM runs in the entry only: its RAM there is more than a desktop session leaves free.
+`/etc/systemd/system/macoine-session.service`) and copies `macoine` to `~/.local/bin`; `remove`
+deletes the three files. The entry sets the VM's RAM, vCPUs, topology and borderless windows as
+it starts it; `macoine start` sets a desktop's back.
 
 ## Speed
 
 - The disk: `./macoine ctl set mac --disk-controller virtio` (after `eject`) puts it on virtio-blk
-  with its own iothread, TRIM, io_uring and no second copy in the host's page cache.
+  with its own iothread, TRIM, io_uring and no second copy in the host's page cache. Its writes
+  go as fast as the host's SSD takes them (here 215 MB/s in the guest against 133–196 MB/s
+  written directly on the host: a DRAM-less SSD 90% full has little fast cache left). Free space
+  on the host's SSD speeds the guest's writes up.
 - `scripts/bench-macos-guest.sh` times disk and CPU in the guest over SSH (Remote Login on, key
   login), for before/after comparisons.
 
