@@ -4,4 +4,5 @@
 # scripts/build-runtime-linux.sh reads this file.
 reims-vgpu  reims-ctl-small-page-mode.patch
 reims-vgpu  reims-ctl-virtio-discard-iothread.patch
+reims-vgpu  reims-ctl-linux-disk-io-uring.patch
 vendor/qemu qemu-small-page-mode.patch

@@ -50,6 +50,9 @@ func DisableProcessPowerThrottling(pid uint32) error {
 	return fmt.Errorf("process power throttling control is only supported on Windows (current OS: %s)", runtime.GOOS)
 }
 
+// ProtectVM is Linux's (host_linux.go).
+func ProtectVM(pid int) error { return nil }
+
 func EnableWHPXElevated() error {
 	return fmt.Errorf("WHPX elevation is only supported on Windows (current OS: %s)", runtime.GOOS)
 }

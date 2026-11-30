@@ -404,6 +404,9 @@ func (a *App) pollVMs(ctx context.Context) {
 			if line, _ := vmstart.ApplyVMAffinity(loc, cachedHost, vmDir, autoPin, cand.pid, det.CPUs, false); line != "" {
 				a.emitLog(cand.name, line)
 			}
+			if err := host.ProtectVM(cand.pid); err != nil {
+				a.emitLog(cand.name, "VM RAM and CPU priority not set: "+err.Error())
+			}
 		}
 		if guideMgr != nil {
 			for _, vm := range vms {

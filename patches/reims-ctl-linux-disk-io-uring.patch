@@ -1,0 +1,35 @@
+--- a/crates/reims-ctl/src/qemu.rs
++++ b/crates/reims-ctl/src/qemu.rs
+@@ -383,6 +383,12 @@
+     if q.installer.is_some() {
+         disk.push_str(",cache.no-flush=on");
+     }
++    // On Linux the virtio disk reads and writes past the host's page cache (O_DIRECT) on io_uring:
++    // the guest caches its own disk, so a second copy in the host's cache only takes the host's RAM,
++    // and io_uring submits from the disk's iothread without QEMU's thread pool.
++    if ctx.host.os == Os::Linux && q.disk_controller == DiskController::Virtio {
++        disk.push_str(",cache.direct=on,aio=io_uring");
++    }
+     match q.disk_controller {
+         // `discard=unmap` passes the guest's TRIMs to the image, which frees their space. QEMU's
+         // NVMe controller needs a serial, and without an address takes slot 3, virtio-net's.
+@@ -1760,7 +1766,8 @@
+                 "-object",
+                 "iothread,id=io0",
+                 "-drive",
+-                "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,discard=unmap",
++                "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,cache.direct=on,aio=io_uring,\
++                 discard=unmap",
+                 "-device",
+                 "virtio-blk-pci,drive=disk,iothread=io0,addr=0x6",
+             ]
+@@ -1790,7 +1797,8 @@
+                 "-object",
+                 "iothread,id=io0",
+                 "-drive",
+-                "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,cache.no-flush=on,discard=unmap",
++                "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,cache.no-flush=on,\
++                 cache.direct=on,aio=io_uring,discard=unmap",
+                 "-device",
+                 "virtio-blk-pci,drive=disk,iothread=io0,addr=0x6",
+             ]

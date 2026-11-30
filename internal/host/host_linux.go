@@ -285,6 +285,23 @@ func GetProcessAffinityMask(pid uint32) (uint64, uint64, error) {
 	return mask, AllCPUsMask(runtime.NumCPU()), nil
 }
 
+// ProtectVM keeps a running VM's RAM out of swap (zram too) and gives its CPU
+// time priority over the host's other apps, through the systemd user scope
+// QEMU runs in (reims-ctl starts it in one). No root: the user manager
+// delegates the cpu and memory controllers. Lasts until the VM stops.
+func ProtectVM(pid int) error {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
+	if err != nil {
+		return err
+	}
+	unit := filepath.Base(strings.TrimSpace(string(b))) // 0::/user.slice/.../reims-ctl-tahoe.scope
+	if !strings.HasSuffix(unit, ".scope") {
+		return fmt.Errorf("QEMU (pid %d) runs in no systemd scope (%s)", pid, unit)
+	}
+	return exec.Command("systemctl", "--user", "set-property", "--runtime", unit,
+		"MemorySwapMax=0", "CPUWeight=1000").Run()
+}
+
 // DisableProcessPowerThrottling has no Linux counterpart (EcoQoS is Windows').
 func DisableProcessPowerThrottling(pid uint32) error { return errors.ErrUnsupported }
 

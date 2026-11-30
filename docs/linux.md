@@ -74,7 +74,14 @@ With the VM stopped:
 - **Disk**: `macoine vm set --disk-controller virtio <vm>` (after `macoine vm eject <vm>`) moves
   the system disk to virtio-blk on its own I/O thread with TRIM, faster than NVMe in Reims-Go's
   measurements (patches/README.md).
+  On Linux that disk also skips the host's page cache (O_DIRECT) and runs on io_uring: macOS
+  caches its own disk, so a second copy in the host's cache only eats the host's RAM.
+- Automatic at every start: the VM's RAM is kept out of swap and zram, and its CPU time comes
+  before the host's other apps (`MemorySwapMax=0`, `CPUWeight=1000` on the systemd scope QEMU
+  runs in).
 - A fresh install indexes for a while (Spotlight, Photos): apps open faster once it is done.
+- `scripts/bench-macos-guest.sh` times disk and CPU in the guest over SSH (Remote Login on, key
+  login), for before/after comparisons.
 
 ## Displays
 

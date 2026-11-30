@@ -31,10 +31,12 @@ sha() { sha256sum "$1" | cut -d' ' -f1; }
 #    first: the patch queue below applies again.
 mkdir -p "$WORK/src"
 [[ -d $SRC/.git ]] || git clone --depth 1 https://github.com/steelbrain/reims-vgpu "$SRC"
+# The tree is reset every run and the queue applied fresh below: patches may
+# touch each other's lines, which an "already applied?" check misreads.
+git -C "$SRC" submodule foreach --quiet 'git reset -q --hard'
+git -C "$SRC" reset -q --hard
 if [[ $(git -C "$SRC" rev-parse HEAD) != "$REIMS_VGPU_REV" ]]; then
   say "reims-vgpu: moving to $REIMS_VGPU_REV"
-  git -C "$SRC" submodule foreach --quiet 'git reset -q --hard'
-  git -C "$SRC" reset -q --hard
   git -C "$SRC" fetch --depth 1 origin "$REIMS_VGPU_REV"
   git -C "$SRC" checkout -q "$REIMS_VGPU_REV"
 fi
@@ -45,7 +47,7 @@ UTIL_REV=$(sed -n 's/^pub const REV: &str = "\([0-9a-f]*\)";/\1/p' "$SRC/crates/
 git -C "$UTIL" checkout -q "$UTIL_REV" 2>/dev/null ||
   { git -C "$UTIL" fetch -q origin "$UTIL_REV" && git -C "$UTIL" checkout -q "$UTIL_REV"; }
 
-# 2. Patch queue: apply each, skip one already applied, stop on a conflict.
+# 2. Patch queue, in order; a conflict stops the build.
 PATCHES_JSON=
 PATCH_FILES=()
 while read -r target file _; do
@@ -56,12 +58,8 @@ while read -r target file _; do
     *) echo "unknown patch target: $target" >&2; exit 1 ;;
   esac
   patch=$ROOT/patches/$file
-  if git -C "$dir" apply --check -R "$patch" 2>/dev/null; then
-    say "patch $file: already applied"
-  else
-    git -C "$dir" apply "$patch"
-    say "patch $file: applied"
-  fi
+  git -C "$dir" apply "$patch"
+  say "patch $file: applied"
   PATCH_FILES+=("$patch")
   PATCHES_JSON+="${PATCHES_JSON:+,}
     {\"name\": \"$file\", \"target\": \"$target\", \"sha256\": \"$(sha "$patch")\"}"

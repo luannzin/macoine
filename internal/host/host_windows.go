@@ -252,6 +252,9 @@ func DisableProcessPowerThrottling(pid uint32) error {
 }
 
 // EnableWHPXElevated invokes a standard Windows UAC prompt to enable Windows Hypervisor Platform.
+// ProtectVM is Linux's (host_linux.go).
+func ProtectVM(pid int) error { return nil }
+
 func EnableWHPXElevated() error {
 	verb, _ := syscall.UTF16PtrFromString("runas")
 	file, _ := syscall.UTF16PtrFromString("powershell.exe")

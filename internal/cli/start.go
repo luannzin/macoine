@@ -72,6 +72,9 @@ func startVM(ctx context.Context, cfg *config.Config, prep *vmstart.Prep, name s
 			if line, _ := vmstart.ApplyVMAffinity(cfg.Locale, rep, vmDir, cfg.AutoPinPCores, *vm.PID, d.CPUs, false); line != "" {
 				fmt.Fprintln(os.Stderr, line)
 			}
+			if err := host.ProtectVM(*vm.PID); err != nil {
+				fmt.Fprintf(os.Stderr, "VM RAM and CPU priority not set: %v\n", err)
+			}
 		}
 	}
 	return nil
