@@ -23,9 +23,13 @@ func TestPlanOfAnEightCoreLaptop(t *testing.T) {
 	if got := p.kernelArgs(); got != want {
 		t.Fatalf("kernelArgs = %q", got)
 	}
+	// The pinned CPUs 4-15 are six cores of two threads: the guest sees as much.
+	if got := p.smp(); got != "-smp cores=6,threads=2" {
+		t.Fatalf("smp = %q", got)
+	}
 	// Under four cores nothing is isolated: Linux keeps sharing them.
 	if small := makePlan(8, cs[:2]); len(small.CPUs) != 0 || small.MemGiB != 4 ||
-		strings.Contains(small.kernelArgs(), "isolcpus") {
+		strings.Contains(small.kernelArgs(), "isolcpus") || small.smp() != "" {
 		t.Fatalf("small plan = %+v", small)
 	}
 }
@@ -64,7 +68,8 @@ func TestGrubScriptMakesAValidEntry(t *testing.T) {
 func TestSessionAndSway(t *testing.T) {
 	u := sessionUnit("luan", "/home/luan/.config/macoine/sway.conf")
 	for _, s := range []string{"User=luan\n", "PAMName=login\n", "TTYPath=/dev/tty1\n",
-		`echo high > "$$f"`, "ExecStart=/usr/bin/sway -c /home/luan/.config/macoine/sway.conf\n"} {
+		`echo high > "$$f"`, `echo performance > "$$p/energy_performance_preference"`,
+		"ExecStart=/usr/bin/sway -c /home/luan/.config/macoine/sway.conf\n"} {
 		if !strings.Contains(u, s) {
 			t.Errorf("session unit lacks %q", s)
 		}
@@ -90,6 +95,8 @@ func TestSessionAndSway(t *testing.T) {
 		`for_window [title="^Reims vGPU( —.*)?$"] move to output eDP-1, fullscreen enable`,
 		`for_window [title="^Reims vGPU .port 1."] move to output HDMI-A-1, fullscreen enable`,
 		"exec /home/luan/.local/bin/macoine mode run tahoe\n",
+		"bindsym --locked XF86MonBrightnessUp exec brightnessctl set 5%+\n",
+		"bindsym --locked XF86AudioRaiseVolume exec wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+\n",
 	} {
 		if !strings.Contains(c, s) {
 			t.Errorf("sway config lacks %q:\n%s", s, c)

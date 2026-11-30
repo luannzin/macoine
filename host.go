@@ -60,10 +60,11 @@ func tscProblem() string {
 		"in /etc/default/grub, run sudo update-grub and restart"
 }
 
-func memTotalGiB() float64 {
+// memInfoGiB reads one /proc/meminfo line ("MemTotal:") in GiB.
+func memInfoGiB(key string) float64 {
 	b, _ := os.ReadFile("/proc/meminfo")
 	for _, l := range strings.Split(string(b), "\n") {
-		if f := strings.Fields(l); len(f) >= 2 && f[0] == "MemTotal:" {
+		if f := strings.Fields(l); len(f) >= 2 && f[0] == key {
 			kb, _ := strconv.ParseFloat(f[1], 64)
 			return kb / (1 << 20)
 		}

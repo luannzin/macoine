@@ -64,18 +64,35 @@ func mode(args []string) error {
 
 // plan is what the macOS entry gives the VM on this host.
 type plan struct {
-	MemGiB int   // guest RAM, all on 1 GiB pages Linux sets aside at boot
-	CPUs   []int // host CPUs only the vCPUs run on: all but the first two cores
+	MemGiB  int   // guest RAM, all on 1 GiB pages Linux sets aside at boot
+	CPUs    []int // host CPUs only the vCPUs run on: all but the first two cores
+	Threads int   // threads a core among them (2 with SMT), 0 where they differ
 }
 
 func makePlan(memGiB float64, cores [][]int) plan {
 	p := plan{MemGiB: max(int(memGiB)-hostKeepGiB, 4)}
 	if len(cores) >= 4 {
+		p.Threads = len(cores[2])
 		for _, c := range cores[2:] {
 			p.CPUs = append(p.CPUs, c...)
+			if len(c) != p.Threads {
+				p.Threads = 0
+			}
 		}
 	}
 	return p
+}
+
+// smp gives the guest the cores and threads of the host CPUs its vCPUs are
+// pinned to: vCPUs 2k and 2k+1 are one core's threads in the guest as on the
+// host (pinVCPUs pins vCPU i to CPUs[i], siblings adjacent), so macOS's
+// scheduler places work as it would on a Mac with Hyper-Threading. QEMU merges
+// it into reims-ctl's own -smp.
+func (p plan) smp() string {
+	if p.Threads < 2 {
+		return ""
+	}
+	return fmt.Sprintf("-smp cores=%d,threads=%d", len(p.CPUs)/p.Threads, p.Threads)
 }
 
 func (p plan) vcpus() int {
@@ -107,10 +124,18 @@ func modeInstall(args []string) error {
 	if newestKernel(7, 2) == "" {
 		return errors.New("the macOS entry needs Linux 7.2 or later in /boot (Ubuntu 26.04: sudo apt install linux-oem-26.04b)")
 	}
-	if _, err := exec.LookPath("sway"); err != nil {
-		return errors.New("the macOS entry's session is sway: sudo apt install sway")
+	// sway is the session; passt the network (reims-ctl falls back to SLIRP
+	// without it); brightnessctl the screen's brightness keys.
+	var missing []string
+	for _, tool := range []string{"sway", "passt", "brightnessctl"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			missing = append(missing, tool)
+		}
 	}
-	p := makePlan(memTotalGiB(), cores())
+	if len(missing) > 0 {
+		return fmt.Errorf("the macOS entry needs: sudo apt install %s", strings.Join(missing, " "))
+	}
+	p := makePlan(memInfoGiB("MemTotal:"), cores())
 	home, _ := os.UserHomeDir()
 	bin := filepath.Join(home, ".local", "bin", "macoine")
 	if err := copySelf(bin); err != nil {
@@ -123,7 +148,8 @@ func modeInstall(args []string) error {
 	if err := os.WriteFile(conf, []byte(swayConf(bin, vm, screens())), 0o644); err != nil {
 		return err
 	}
-	if err := ctl("set", vm, "--memory", fmt.Sprintf("%dG", p.MemGiB), "--cpus", strconv.Itoa(p.vcpus()), "--borderless", "true"); err != nil {
+	if err := ctl("set", vm, "--memory", fmt.Sprintf("%dG", p.MemGiB), "--cpus", strconv.Itoa(p.vcpus()),
+		"--borderless", "true", "--extra-args", p.smp()); err != nil {
 		return err
 	}
 	u, err := user.Current()
@@ -234,20 +260,33 @@ func modeStatus() error {
 		}
 		fmt.Printf("macOS entry: installed (%s)\nits command line adds: %s\n", grubFile, args)
 	}
-	p := makePlan(memTotalGiB(), cores())
+	p := makePlan(memInfoGiB("MemTotal:"), cores())
 	fmt.Printf("this host's plan: %d GiB, %d vCPUs on CPUs %s\n", p.MemGiB, p.vcpus(), or(cpuList(p.CPUs), "shared"))
 	cmdline, _ := os.ReadFile("/proc/cmdline")
 	if strings.Contains(string(cmdline), "systemd.unit=macoine.target") {
-		iso, _ := os.ReadFile("/sys/devices/system/cpu/isolated")
-		fmt.Printf("running in the macOS entry: %d free 1 GiB pages, isolated CPUs %s\n", freeGiBPages(), strings.TrimSpace(string(iso)))
+		// What Linux has left beside the VM: the margin hostKeepGiB guesses.
+		fmt.Printf("running in the macOS entry: isolated CPUs %s, free 1 GiB pages %s, "+
+			"MemAvailable %.1f GiB, GPU memory in use %.1f GiB\n",
+			readTrim("/sys/devices/system/cpu/isolated"), readTrim("/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages"),
+			memInfoGiB("MemAvailable:"), gttUsedGiB())
 	}
 	return nil
 }
 
-func freeGiBPages() int {
-	b, _ := os.ReadFile("/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages")
-	n, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	return n
+func readTrim(path string) string {
+	b, _ := os.ReadFile(path)
+	return strings.TrimSpace(string(b))
+}
+
+// gttUsedGiB is the GPU memory amdgpu has taken out of RAM (GTT), on every card.
+func gttUsedGiB() float64 {
+	paths, _ := filepath.Glob("/sys/class/drm/card*/device/mem_info_gtt_used")
+	var n float64
+	for _, p := range paths {
+		v, _ := strconv.ParseFloat(readTrim(p), 64)
+		n += v
+	}
+	return n / (1 << 30)
 }
 
 // modeRun is the entry's session: start the VM on a display per screen, pin
@@ -454,7 +493,9 @@ AllowIsolate=yes
 `
 
 // sessionUnit logs user in on tty1 and runs sway there, as a display manager
-// would, with the iGPU at its top clocks while macOS runs.
+// would. First, as root: the GPU at its top clocks and the CPUs on the
+// performance governor and energy preference. Nothing puts them back: the
+// entry always ends in a power-off or a restart.
 func sessionUnit(user, swayConf string) string {
 	return fmt.Sprintf(`[Unit]
 Description=macOS session (macoine)
@@ -474,9 +515,8 @@ StandardError=journal
 UtmpIdentifier=tty1
 UtmpMode=user
 Environment=XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway
-ExecStartPre=+-/bin/sh -c 'for f in /sys/class/drm/card*/device/power_dpm_force_performance_level; do echo high > "$$f"; done'
+ExecStartPre=+-/bin/sh -c 'for f in /sys/class/drm/card*/device/power_dpm_force_performance_level; do echo high > "$$f"; done; for p in /sys/devices/system/cpu/cpufreq/policy*; do echo performance > "$$p/energy_performance_preference"; echo performance > "$$p/scaling_governor"; done 2>/dev/null'
 ExecStart=/usr/bin/sway -c %s
-ExecStopPost=+-/bin/sh -c 'for f in /sys/class/drm/card*/device/power_dpm_force_performance_level; do echo auto > "$$f"; done'
 `, user, swayConf)
 }
 
@@ -491,6 +531,13 @@ default_floating_border none
 output * bg #000000 solid_color
 # Emergency exit: restart, into Linux (the boot menu's default).
 bindsym --locked Ctrl+Alt+Shift+BackSpace exec systemctl reboot
+# The laptop's Fn keys work the host's speakers and screen, as on a Mac.
+bindsym --locked XF86AudioRaiseVolume exec wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+
+bindsym --locked XF86AudioLowerVolume exec wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-
+bindsym --locked XF86AudioMute exec wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
+bindsym --locked XF86AudioMicMute exec wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle
+bindsym --locked XF86MonBrightnessUp exec brightnessctl set 5%+
+bindsym --locked XF86MonBrightnessDown exec brightnessctl set 5%-
 `)
 	for i, s := range screens {
 		title := "^Reims vGPU( —.*)?$"

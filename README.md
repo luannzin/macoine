@@ -46,7 +46,7 @@ Install macOS in the VM's window: Disk Utility, View → Show All Devices, erase
 ## The macOS entry
 
 ```sh
-sudo apt install sway
+sudo apt install sway passt brightnessctl
 ./macoine mode install     # one sudo prompt: "macOS (macoine)" joins the boot menu
 ./macoine mode boot        # restart into macOS once (or pick it in the menu)
 ./macoine mode status
@@ -59,11 +59,28 @@ The entry boots the same kernel into a Linux that runs nothing but the VM:
   so the guest's memory costs one TLB entry a GiB and starts with no huge-page merging.
 - **CPU**: every core but the first two is taken away from Linux's scheduler (`isolcpus`,
   `nohz_full`, `rcu_nocbs`) and each vCPU is pinned to one of their threads; Linux, QEMU's GPU
-  and disk threads keep the first two cores.
+  and disk threads keep the first two cores. macOS sees those cores as they are (6 cores of 2
+  threads here), and the CPUs run on the performance governor.
 - **GPU**: no desktop, no compositing: sway shows macOS's displays full screen, one per screen
-  (display *i* on screen *i*), and the iGPU runs at its top clocks.
+  (display *i* on screen *i*), and the GPU runs at its top clocks.
+- **Network**: passt over vhost-user instead of QEMU's built-in SLIRP.
 - The VM's RAM never goes to swap or zram, and its CPU time comes first.
 - Shutting macOS down powers the PC off. **Ctrl+Alt+Shift+Backspace** restarts it, into Linux.
+
+Why not 100% of the machine: the GPU work (Metal translated to Vulkan, presenting frames) runs on
+the host's CPU and memory, beside the vCPUs. The first two cores keep that work off the vCPUs, so
+frames don't wait on macOS's own load, and the 6 GiB keep the GPU memory an iGPU takes out of RAM
+from running out. `macoine mode status`, run in the entry, shows what Linux actually uses; the
+margin can shrink once that is measured.
+
+## Keys
+
+The PC keyboard reaches macOS by position: **Super (Windows key) is ⌘ Command**, Alt is ⌥
+Option, Ctrl is Control. To have ⌘ next to the space bar as on a Mac, swap them in macOS: System
+Settings → Keyboard → Keyboard Shortcuts → Modifier Keys → Option ↔ Command. Fn itself never
+leaves the keyboard (the laptop handles it), and the Globe key has no PC equivalent; the laptop's
+Fn+volume and Fn+brightness keys work the speakers and the screen. macOS's keyboard layout should
+match the physical one (Brazilian ABNT2, for example).
 
 Linux's own entry is untouched and stays the default; the menu shows for 5 seconds. `install`
 writes three files (`/etc/grub.d/42_macoine`, `/etc/systemd/system/macoine.target`,
