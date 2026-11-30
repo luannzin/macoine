@@ -1,31 +1,29 @@
 #!/usr/bin/env bash
-# Builds macoine's Linux x86-64 runtime: reims-ctl, reims-util and QEMU with
-# reims-vgpu's library linked in, from pinned upstream commits plus the patch
-# queue in patches/series-linux.txt, and packs it in the layout
-# internal/runtime installs (docs/portable-runtime-spec.md §2.1, without .exe).
+# Builds macoine's runtime: reims-ctl, reims-util and QEMU with reims-vgpu's
+# library linked in, from pinned upstream commits plus patches/series.txt, and
+# installs it as macoine's current runtime.
 #
 #   scripts/build-runtime-linux.sh
 #
-# Sources and builds go to runtime/ (which .gitignore leaves out); the output
-# is runtime/out/reims-runtime-linux-x64-<id>.tar.zst and its .sha256
-# sidecar, <id> being the upstream short commit, "-linux-" and a hash of the
-# patch set. Install it with
-# `macoine runtime install <archive>`.
+# Sources and builds go to .build/ (which .gitignore leaves out); the runtime
+# goes to $MACOINE_DATA/runtimes/<id> (default ~/.local/share/macoine), <id>
+# being the upstream short commit and a hash of the patch set, and
+# runtimes/current points at it.
 #
-# Needs the build packages of upstream's scripts/install-ctl.sh (its apt_pkgs),
-# rustup, and network access for the first run. Runs again incrementally.
+# Needs the build packages of upstream's scripts/install-ctl.sh (its apt_pkgs,
+# see README.md), rustup, and network access for the first run. Runs again
+# incrementally.
 set -euo pipefail
 
 REIMS_VGPU_REV=3731afd9b13416a24f74ec27a90b3913aef2dcc0
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-WORK=$ROOT/runtime
-OUT=$WORK/out
+WORK=$ROOT/.build
+DATA=${MACOINE_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/macoine}
 SRC=$WORK/src/reims-vgpu
 UTIL=$WORK/src/reims-util
 BUILD=$WORK/build
 say() { printf '==> %s\n' "$*"; }
-sha() { sha256sum "$1" | cut -d' ' -f1; }
 
 # 1. Sources at the pinned commits. A checkout at another commit is reset
 #    first: the patch queue below applies again.
@@ -48,7 +46,6 @@ git -C "$UTIL" checkout -q "$UTIL_REV" 2>/dev/null ||
   { git -C "$UTIL" fetch -q origin "$UTIL_REV" && git -C "$UTIL" checkout -q "$UTIL_REV"; }
 
 # 2. Patch queue, in order; a conflict stops the build.
-PATCHES_JSON=
 PATCH_FILES=()
 while read -r target file _; do
   [[ -z ${target:-} || $target == \#* ]] && continue
@@ -61,9 +58,7 @@ while read -r target file _; do
   git -C "$dir" apply "$patch"
   say "patch $file: applied"
   PATCH_FILES+=("$patch")
-  PATCHES_JSON+="${PATCHES_JSON:+,}
-    {\"name\": \"$file\", \"target\": \"$target\", \"sha256\": \"$(sha "$patch")\"}"
-done <"$ROOT/patches/series-linux.txt"
+done <"$ROOT/patches/series.txt"
 
 # 3. The library, QEMU on it, reims-ctl and reims-util.
 TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$SRC/rust-toolchain.toml")
@@ -93,64 +88,30 @@ say "reims-ctl"
 say "reims-util"
 (cd "$UTIL" && cargo "+$TOOLCHAIN" build --release)
 
-# 4. Stage and pack. The id names the patch set too, so a new queue installs
-#    beside the old runtime instead of over it (a running VM may use that one).
+# 4. Install as runtimes/<id> and point runtimes/current at it. The id names
+#    the patch set too, so a new build installs beside the one a running VM
+#    may still use.
 # ponytail: the binaries link this host's system libraries (glib, pixman,
-# slirp, spice, gtk, ...), so the archive runs on this distro release alone.
-# A portable build bundles them under lib/ with an $ORIGIN rpath, leaving
-# glibc, libvulkan.so.1 and the GPU driver stack to the host.
-ID="${REIMS_VGPU_REV:0:7}-linux-$(cat "${PATCH_FILES[@]}" | sha256sum | cut -c1-6)"
-NAME=reims-runtime-$ID
-STAGE=$BUILD/stage/$NAME
-rm -rf "$BUILD/stage"
-mkdir -p "$STAGE/bin" "$STAGE/qemu/bin" "$STAGE/patches" "$STAGE/licenses/qemu"
-cp "$SRC/crates/reims-ctl/target/release/reims-ctl" "$UTIL/target/release/reims-util" "$STAGE/bin/"
-cp "$BUILD/qemu-stage/qemu/bin/qemu-system-x86_64" "$BUILD/qemu-stage/qemu/bin/qemu-img" "$STAGE/qemu/bin/"
-cp "$SRC/target/dist-vulkan/bin/reims-vgpu-compile" "$STAGE/qemu/bin/"
-cp -r "$BUILD/qemu-stage/qemu/share" "$STAGE/qemu/"
-cp "${PATCH_FILES[@]}" "$STAGE/patches/"
-cp "$ROOT/NOTICE.md" "$STAGE/"
-cp -r "$SRC/LICENSE" "$SRC/LICENSES" "$STAGE/licenses/"
-cp "$SRC/vendor/qemu/COPYING" "$SRC/vendor/qemu/COPYING.LIB" "$STAGE/licenses/qemu/"
-
-FILES=(bin/reims-ctl bin/reims-util qemu/bin/qemu-system-x86_64 qemu/bin/qemu-img qemu/bin/reims-vgpu-compile)
-SHA_JSON=
-for f in "${FILES[@]}"; do
-  SHA_JSON+="${SHA_JSON:+,}
-    \"$f\": \"$(sha "$STAGE/$f")\""
-done
-QEMU_VERSION=$("$STAGE/qemu/bin/qemu-system-x86_64" --version | head -1)
-METAL_REV=$(sed -n 's/^metal2vulkan = .*rev = "\([0-9a-f]*\)".*/\1/p' "$SRC/Cargo.toml" | head -1)
-cat >"$STAGE/manifest.json" <<EOF
-{
-  "schema_version": 2,
-  "name": "$NAME",
-  "platform": "linux-x86_64",
-  "upstream_repo": "https://github.com/steelbrain/reims-vgpu",
-  "commit": "$ID",
-  "full_commit": "$REIMS_VGPU_REV",
-  "qemu_version": "$QEMU_VERSION",
-  "util_version": "$UTIL_REV",
-  "built_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-  "file_count": $(find "$STAGE" -type f | wc -l),
-  "raw_bytes": $(du -sb "$STAGE" | cut -f1),
-  "sha256": {$SHA_JSON
-  },
-  "vendor_qemu_commit": "$QEMU_REV",
-  "util_commit": "$UTIL_REV",
-  "metal2vulkan_commit": "$METAL_REV",
-  "patches": [$PATCHES_JSON
-  ],
-  "channel": "alpha",
-  "kind": "reims-vgpu",
-  "runtime_api": "1.0.0",
-  "license": "GPL-2.0-or-later OR LGPL-3.0-or-later; QEMU GPL-2.0",
-  "origin": "official"
-}
+# slirp, spice, gtk, ...), so the runtime runs on this distro release alone.
+# Another distro builds its own; a shared build bundles them under lib/ with
+# an $ORIGIN rpath, leaving glibc, libvulkan.so.1 and the GPU drivers to the host.
+ID="${REIMS_VGPU_REV:0:7}-$(cat "${PATCH_FILES[@]}" | sha256sum | cut -c1-6)"
+DEST=$DATA/runtimes/$ID
+rm -rf "$DEST.tmp"
+mkdir -p "$DEST.tmp/bin" "$DEST.tmp/qemu/bin"
+cp "$SRC/crates/reims-ctl/target/release/reims-ctl" "$UTIL/target/release/reims-util" "$DEST.tmp/bin/"
+cp "$BUILD/qemu-stage/qemu/bin/qemu-system-x86_64" "$BUILD/qemu-stage/qemu/bin/qemu-img" \
+  "$SRC/target/dist-vulkan/bin/reims-vgpu-compile" "$DEST.tmp/qemu/bin/"
+cp -r "$BUILD/qemu-stage/qemu/share" "$DEST.tmp/qemu/"
+cat >"$DEST.tmp/PROVENANCE" <<EOF
+reims-vgpu    $REIMS_VGPU_REV https://github.com/steelbrain/reims-vgpu
+vendor/qemu   $QEMU_REV
+metal2vulkan  $(sed -n 's/^metal2vulkan = .*rev = "\([0-9a-f]*\)".*/\1/p' "$SRC/Cargo.toml" | head -1)
+reims-util    $UTIL_REV
+patches       $(basename -a "${PATCH_FILES[@]}" | tr '\n' ' ')
+built         $(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
-
-mkdir -p "$OUT"
-ARCHIVE=$OUT/reims-runtime-linux-x64-$ID.tar.zst
-tar -C "$BUILD/stage" --zstd -cf "$ARCHIVE" "$NAME"
-(cd "$OUT" && sha256sum "$(basename "$ARCHIVE")" >"$(basename "$ARCHIVE").sha256")
-say "$ARCHIVE ($(du -h "$ARCHIVE" | cut -f1))"
+rm -rf "$DEST"
+mv "$DEST.tmp" "$DEST"
+ln -sfn "$ID" "$DATA/runtimes/current"
+say "runtime $ID installed in $DEST (runtimes/current)"

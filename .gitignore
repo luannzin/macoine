@@ -1,19 +1,8 @@
-# Build & Wails artifacts
-/build/bin/
-/dist/
-/frontend/dist/
-/frontend/node_modules/
-*.exe
-*.dll
-*.so
-*.dylib
-*.zip
-*.tar.zst
-*.7z
-
-# Runtime & VM data (NEVER commit images, firmware, or runtime bundles)
-/runtime/
-/data/
+# Runtime sources and builds (scripts/build-runtime-linux.sh)
+/.build/
+# The binary (go build)
+/macoine
+# Never commit disks, installers or firmware
 *.qcow2
 *.img
 *.dmg
@@ -21,13 +10,3 @@
 *.fd
 *.rom
 *.iso
-
-# OS / IDE / Logs
-.DS_Store
-Thumbs.db
-*.log
-.vscode/
-.idea/
-
-# Local debugging scratch, work orders, run logs, caches, scratch worktrees
-.debug/

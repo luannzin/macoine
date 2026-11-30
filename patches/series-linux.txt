@@ -1,8 +1,0 @@
-# Patch queue of the Linux runtime, in the order applied (see patches/README.md).
-# One patch per line: <target> <file>, target as in series.txt ("reims-vgpu" is
-# the upstream repository root, "vendor/qemu" its QEMU submodule).
-# scripts/build-runtime-linux.sh reads this file.
-reims-vgpu  reims-ctl-small-page-mode.patch
-reims-vgpu  reims-ctl-virtio-discard-iothread.patch
-reims-vgpu  reims-ctl-linux-disk-io-uring.patch
-vendor/qemu qemu-small-page-mode.patch
