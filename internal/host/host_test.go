@@ -1,6 +1,9 @@
 package host
 
-import "testing"
+import (
+	goruntime "runtime"
+	"testing"
+)
 
 func TestGPUClassificationAndRecommendation(t *testing.T) {
 	gpus := []GPUInfo{
@@ -67,7 +70,12 @@ func TestGPUCompatibilityGradingAndRecommendation(t *testing.T) {
 		GPUInfo{Name: "AMD Radeon Graphics", VulkanICD: `C:\amd-vulkan64.json`, VendorID: "1002", DeviceID: "164c"},
 		&VulkanDeviceProbe{Name: "AMD Radeon(TM) Graphics", VendorID: 0x1002, DeviceID: 0x164c, DeviceType: 1, APIVersion: v13, Extensions: allReqExts},
 	)
-	if vega7.Kind != GPUIntegrated || vega7.Compat != GPUCompatWarn || vega7.CompatCode != "amd_legacy_win_driver" {
+	// The warning is about Windows' Adrenalin driver; elsewhere (RADV) the GPU is supported.
+	wantCode, wantCompat := "ok", GPUCompatSupported
+	if goruntime.GOOS == "windows" {
+		wantCode, wantCompat = "amd_legacy_win_driver", GPUCompatWarn
+	}
+	if vega7.Kind != GPUIntegrated || vega7.Compat != wantCompat || vega7.CompatCode != wantCode {
 		t.Fatalf("vega7 = %+v", vega7)
 	}
 
@@ -76,7 +84,7 @@ func TestGPUCompatibilityGradingAndRecommendation(t *testing.T) {
 		GPUInfo{Name: "AMD Radeon RX 6600 XT", VulkanICD: `C:\amd-vulkan64.json`, VendorID: "1002", DeviceID: "73ff"},
 		&VulkanDeviceProbe{Name: "AMD Radeon RX 6600 XT", VendorID: 0x1002, DeviceID: 0x73ff, DeviceType: 2, APIVersion: v13, Extensions: allReqExts},
 	)
-	if rx6600.Compat != GPUCompatWarn || rx6600.CompatCode != "amd_rdna2_device_lost" {
+	if goruntime.GOOS == "windows" && (rx6600.Compat != GPUCompatWarn || rx6600.CompatCode != "amd_rdna2_device_lost") {
 		t.Fatalf("rx6600 = %+v", rx6600)
 	}
 
@@ -133,7 +141,7 @@ func TestGPUCompatibilityGradingAndRecommendation(t *testing.T) {
 			{Name: "NVIDIA GeForce RTX 3060", VendorID: 0x10de, DeviceID: 0x2504, DeviceType: 2, APIVersion: v13, Extensions: allReqExts},
 		},
 	)
-	if len(merged) != 2 || merged[0].Compat != GPUCompatWarn || merged[1].Compat != GPUCompatSupported {
+	if len(merged) != 2 || merged[0].Compat != wantCompat || merged[1].Compat != GPUCompatSupported {
 		t.Fatalf("merged = %+v", merged)
 	}
 }

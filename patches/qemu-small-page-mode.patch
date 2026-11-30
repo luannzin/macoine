@@ -1,0 +1,235 @@
+diff --git a/backends/hostmem.c b/backends/hostmem.c
+index d5fa574..5756391 100644
+--- a/backends/hostmem.c
++++ b/backends/hostmem.c
+@@ -27,6 +27,9 @@
+ #include "qemu/error-report.h"
+ #include "qemu/units.h"
+ #include "hw/core/qdev.h"
++#ifdef CONFIG_LINUX
++#include <sys/utsname.h>
++#endif
+ 
+ #ifdef CONFIG_NUMA
+ #include <numaif.h>
+@@ -370,6 +373,23 @@ static void host_memory_backend_collapse(HostMemoryBackend *backend,
+         memory_region_get_fd(&backend->mr) < 0 || pagesize != 4 * KiB) {
+         return;
+     }
++    /*
++     * Before Linux 7.2 a udmabuf over a large folio is malformed (reims-vgpu
++     * issue 185): leave the RAM on its base pages there, which the
++     * reims-graphics device accepts where shmem cannot put it on large
++     * folios by itself (qemu_linux_shmem_thp_off).
++     */
++    {
++        struct utsname uts;
++
++        if (uname(&uts) == 0 && !qemu_linux_release_meets_floor(uts.release)) {
++            name = host_memory_backend_get_name(backend);
++            info_report("memory backend '%s': left on 4 KiB pages, no "
++                        "MADV_COLLAPSE: Linux %s is older than 7.2",
++                        name, uts.release);
++            return;
++        }
++    }
+     t0 = g_get_monotonic_time();
+     for (uintptr_t addr = start; addr < end; addr += huge) {
+         if (madvise((void *)addr, huge, MADV_COLLAPSE) == 0) {
+diff --git a/hw/display/reims-graphics-pci.c b/hw/display/reims-graphics-pci.c
+index db10858..735d6d4 100644
+--- a/hw/display/reims-graphics-pci.c
++++ b/hw/display/reims-graphics-pci.c
+@@ -2466,8 +2466,28 @@ static bool reims_graphics_linux_floor(Error **errp)
+         pstrcpy(uts.release, sizeof(uts.release), "unknown");
+     }
+     if (!qemu_linux_release_meets_floor(uts.release)) {
++        /*
++         * Small-page mode: with guest RAM on base pages alone every folio
++         * offset in a udmabuf is 0 and its table is well formed. That holds
++         * where shmem never makes a large folio by itself, the backend left
++         * the RAM uncollapsed (host_memory_backend_collapse) and no RAM block
++         * is on hugetlbfs. 6.13 stays the floor: before it KVM can't map the
++         * higher-order pages TTM's drivers allocate.
++         */
++        if (qemu_linux_release_at_least(uts.release, 6, 13) &&
++            qemu_linux_shmem_thp_off() &&
++            qemu_ram_pagesize_largest() == qemu_real_host_page_size()) {
++            warn_report("%s: Linux %s is older than 7.2: guest RAM stays on "
++                        "4 KiB pages (small-page mode), which is safe but "
++                        "slower; Linux 7.2 or later puts it on huge pages",
++                        TYPE_REIMS_GRAPHICS_PCI, uts.release);
++            return true;
++        }
+         error_setg(errp, "%s: this host runs Linux %s, and the device needs "
+-                   "Linux 7.2 or later: before 7.2 a udmabuf over large pages "
++                   "Linux 7.2 or later, or Linux 6.13 or later with shmem's "
++                   "transparent huge pages off (never or deny in every "
++                   "/sys/kernel/mm/transparent_hugepage/*shmem_enabled) and "
++                   "no hugetlbfs RAM: before 7.2 a udmabuf over large pages "
+                    "is malformed, and an AMD GPU is bound to the wrong pages "
+                    "of the guest's memory", TYPE_REIMS_GRAPHICS_PCI,
+                    uts.release);
+diff --git a/include/qemu/cutils.h b/include/qemu/cutils.h
+index 427a5d4..7efbc62 100644
+--- a/include/qemu/cutils.h
++++ b/include/qemu/cutils.h
+@@ -186,6 +186,32 @@ char *size_to_str(uint64_t val);
+  */
+ bool qemu_linux_release_meets_floor(const char *release);
+ 
++/**
++ * qemu_linux_release_at_least:
++ * @release: a Linux kernel release, as uname(2) gives it
++ * @major: the major version asked for
++ * @minor: the minor version asked for
++ *
++ * Returns: whether @release's leading "MAJOR.MINOR" is @major.@minor or
++ * later; false where @release does not start with two numbers and a dot
++ * between them.
++ */
++bool qemu_linux_release_at_least(const char *release, unsigned long major,
++                                 unsigned long minor);
++
++/**
++ * qemu_linux_shmem_thp_off:
++ *
++ * Returns: whether the kernel's shmem can only hold base pages: every
++ * /sys/kernel/mm/transparent_hugepage shmem_enabled (the global one and each
++ * hugepages-<size>kB one, "inherit" following the global one) is "never" or
++ * "deny", or the kernel has no transparent huge pages. QEMU then never puts
++ * a memfd's RAM in a large folio unless it collapses it (MADV_COLLAPSE). On
++ * Linux before 7.2 that keeps a udmabuf of guest RAM well formed (every
++ * folio offset is 0; reims-vgpu issue 185). False off Linux.
++ */
++bool qemu_linux_shmem_thp_off(void);
++
+ /**
+  * freq_to_str:
+  * @freq_hz: frequency to stringify
+diff --git a/tests/unit/test-cutils.c b/tests/unit/test-cutils.c
+index 79347db..a4ddec2 100644
+--- a/tests/unit/test-cutils.c
++++ b/tests/unit/test-cutils.c
+@@ -3721,6 +3721,19 @@ static void test_qemu_linux_release_meets_floor(void)
+     g_assert_false(qemu_linux_release_meets_floor(NULL));
+ }
+ 
++/* The small-page mode's floor, 6.13, by the same parse. */
++static void test_qemu_linux_release_at_least(void)
++{
++    g_assert_true(qemu_linux_release_at_least("6.13", 6, 13));
++    g_assert_true(qemu_linux_release_at_least("7.0.0-44-generic", 6, 13));
++    g_assert_true(qemu_linux_release_at_least("6.14.2", 6, 13));
++    g_assert_false(qemu_linux_release_at_least("6.12.117+deb13-amd64", 6, 13));
++    g_assert_false(qemu_linux_release_at_least("5.19", 6, 13));
++    g_assert_false(qemu_linux_release_at_least("7.0.0-44-generic", 7, 2));
++    g_assert_false(qemu_linux_release_at_least("garbage", 6, 13));
++    g_assert_false(qemu_linux_release_at_least(NULL, 6, 13));
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -4097,6 +4110,8 @@ int main(int argc, char **argv)
+ 
+     g_test_add_func("/cutils/linux_release_meets_floor",
+                     test_qemu_linux_release_meets_floor);
++    g_test_add_func("/cutils/linux_release_at_least",
++                    test_qemu_linux_release_at_least);
+ 
+     return g_test_run();
+ }
+diff --git a/util/cutils.c b/util/cutils.c
+index 0c84089..846d6eb 100644
+--- a/util/cutils.c
++++ b/util/cutils.c
+@@ -52,7 +52,8 @@
+ #include "qemu/cutils.h"
+ #include "qemu/error-report.h"
+ 
+-bool qemu_linux_release_meets_floor(const char *release)
++bool qemu_linux_release_at_least(const char *release, unsigned long major,
++                                 unsigned long minor)
+ {
+     unsigned long maj, min;
+     char *end;
+@@ -65,7 +66,77 @@ bool qemu_linux_release_meets_floor(const char *release)
+         return false;
+     }
+     min = strtoul(end + 1, &end, 10);
+-    return maj > 7 || (maj == 7 && min >= 2);
++    return maj > major || (maj == major && min >= minor);
++}
++
++bool qemu_linux_release_meets_floor(const char *release)
++{
++    return qemu_linux_release_at_least(release, 7, 2);
++}
++
++/*
++ * The bracketed word of a sysfs THP setting ("always [never] ..."): whether
++ * it is "never" or "deny"; *inherit says it is "inherit" instead.
++ */
++static bool shmem_setting_off(const char *path, bool *inherit)
++{
++    g_autofree char *text = NULL;
++    const char *open, *close;
++    size_t len;
++
++    *inherit = false;
++    if (!g_file_get_contents(path, &text, NULL, NULL)) {
++        return false;
++    }
++    open = strchr(text, '[');
++    close = open ? strchr(open, ']') : NULL;
++    if (!close) {
++        return false;
++    }
++    len = close - open - 1;
++    if (len == 7 && !strncmp(open + 1, "inherit", len)) {
++        *inherit = true;
++        return false;
++    }
++    return (len == 5 && !strncmp(open + 1, "never", len)) ||
++           (len == 4 && !strncmp(open + 1, "deny", len));
++}
++
++bool qemu_linux_shmem_thp_off(void)
++{
++#ifdef CONFIG_LINUX
++    static const char thp[] = "/sys/kernel/mm/transparent_hugepage";
++    g_autofree char *global = g_strdup_printf("%s/shmem_enabled", thp);
++    g_autoptr(GDir) dir = NULL;
++    const char *name;
++    bool inherit, global_off;
++
++    if (!g_file_test(thp, G_FILE_TEST_IS_DIR)) {
++        return true; /* no transparent huge pages at all */
++    }
++    global_off = shmem_setting_off(global, &inherit);
++    if (!global_off) {
++        return false;
++    }
++    dir = g_dir_open(thp, 0, NULL);
++    while (dir && (name = g_dir_read_name(dir))) {
++        g_autofree char *path = NULL;
++
++        if (!g_str_has_prefix(name, "hugepages-")) {
++            continue;
++        }
++        path = g_strdup_printf("%s/%s/shmem_enabled", thp, name);
++        if (!g_file_test(path, G_FILE_TEST_EXISTS)) {
++            continue;
++        }
++        if (!shmem_setting_off(path, &inherit) && !inherit) {
++            return false;
++        }
++    }
++    return true;
++#else
++    return false;
++#endif
+ }
+ 
+ void strpadcpy(char *buf, int buf_size, const char *str, char pad)

@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"time"
 
@@ -56,6 +57,18 @@ func New(cfg config.Config, log func(string)) (*Prep, error) {
 // followed by "failed to initialize whpx: No space left on device" (-ENOSPC),
 // which misleads users into checking disk space.
 func (p *Prep) CheckWHPX(rep host.Report) error {
+	if goruntime.GOOS == "linux" {
+		// Report.WHPX carries KVM's state on Linux (host.Inspect); reims-ctl's
+		// own preflight checks the rest (kernel, udmabuf) at start.
+		switch rep.WHPX {
+		case host.WHPXReady:
+			return nil
+		case host.WHPXNoHypervisor:
+			return fmt.Errorf("%s", i18n.T(p.cfg.Locale, "err.kvm_no_hypervisor"))
+		default:
+			return fmt.Errorf("%s", i18n.T(p.cfg.Locale, "err.kvm_missing"))
+		}
+	}
 	switch rep.WHPX {
 	case host.WHPXReady:
 		return nil

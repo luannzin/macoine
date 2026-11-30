@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 
 	"github.com/Nwflower/reims-go/internal/config"
@@ -175,16 +177,21 @@ func cmdDoctor(cfg *config.Config, loc i18n.Locale, args []string) error {
 		fmt.Printf("%-36s: %.1f GB (%s)\n", i18n.T(loc, "doctor.disk"), rep.FreeDiskGB, rep.DataRoot)
 	}
 
-	whpxKey := "doctor.whpx.unsupported"
+	// Report.WHPX carries KVM's state on Linux (host.Inspect).
+	hv := "whpx"
+	if goruntime.GOOS == "linux" {
+		hv = "kvm"
+	}
+	hvKey := "doctor.whpx.unsupported"
 	switch rep.WHPX {
 	case host.WHPXReady:
-		whpxKey = "doctor.whpx.ok"
+		hvKey = "doctor." + hv + ".ok"
 	case host.WHPXNoHypervisor:
-		whpxKey = "doctor.whpx.no_hv"
+		hvKey = "doctor." + hv + ".no_hv"
 	case host.WHPXMissing:
-		whpxKey = "doctor.whpx.missing"
+		hvKey = "doctor." + hv + ".missing"
 	}
-	fmt.Printf("%-36s: %s\n", i18n.T(loc, "doctor.whpx"), i18n.T(loc, whpxKey))
+	fmt.Printf("%-36s: %s\n", i18n.T(loc, "doctor."+hv), i18n.T(loc, hvKey))
 
 	if len(rep.GPUs) == 0 {
 		fmt.Printf("%-36s: %s\n", i18n.T(loc, "doctor.gpu"), i18n.T(loc, "doctor.gpu.none"))
@@ -230,6 +237,15 @@ func cmdDoctor(cfg *config.Config, loc i18n.Locale, args []string) error {
 		fmt.Printf("%-36s: %s\n", i18n.T(loc, "doctor.runtime"), i18n.T(loc, "doctor.runtime.none"))
 	} else {
 		fmt.Printf("%-36s: %s\n", i18n.T(loc, "doctor.runtime"), i18n.T(loc, "doctor.runtime.active", active.Commit, active.Dir))
+		if goruntime.GOOS == "linux" {
+			// reims-ctl checks what a Linux start needs (kernel and page mode,
+			// /dev/udmabuf, vm.max_map_count, the GPUs a VM can be given).
+			fmt.Printf("%s:\n", i18n.T(loc, "doctor.runtime_checks"))
+			c := exec.Command(active.ReimsCtlPath(), "doctor")
+			c.Env = rt.BuildChildEnv(cfg, *active)
+			c.Stdout, c.Stderr = os.Stdout, os.Stderr
+			_ = c.Run() // its FAIL lines say what is wrong; doctor itself still succeeds
+		}
 	}
 	if len(rep.DeepBackingChains) > 0 {
 		fmt.Printf("%s:\n", i18n.T(loc, "doctor.cow_chain"))

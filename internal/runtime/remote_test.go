@@ -15,6 +15,21 @@ import (
 	"time"
 )
 
+// The fixtures below name Windows archives; pin the platform so they read the
+// same on every OS the tests run on.
+func TestMain(m *testing.M) {
+	runtimePlatform = "win-x64"
+	os.Exit(m.Run())
+}
+
+func TestArchiveAssetNamesThePlatform(t *testing.T) {
+	defer func(p string) { runtimePlatform = p }(runtimePlatform)
+	runtimePlatform = "linux-x64"
+	if got := archiveAsset("3731afd-linux"); got != "reims-runtime-linux-x64-3731afd-linux.tar.zst" {
+		t.Fatalf("archiveAsset = %q", got)
+	}
+}
+
 type fakeGitHub struct {
 	srv     *httptest.Server
 	archive []byte

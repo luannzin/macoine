@@ -2,6 +2,7 @@ package vmstart
 
 import (
 	"context"
+	goruntime "runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,6 +19,16 @@ func TestCheckWHPX(t *testing.T) {
 
 	if err := pZh.CheckWHPX(host.Report{WHPX: host.WHPXReady}); err != nil {
 		t.Fatalf("WHPXReady should pass, got %v", err)
+	}
+	if goruntime.GOOS == "linux" {
+		// The field carries KVM's state there.
+		if err := pEn.CheckWHPX(host.Report{WHPX: host.WHPXNoHypervisor}); err == nil || !strings.Contains(err.Error(), "no /dev/kvm") {
+			t.Fatalf("no KVM (en-US) = %v", err)
+		}
+		if err := pEn.CheckWHPX(host.Report{WHPX: host.WHPXMissing}); err == nil || !strings.Contains(err.Error(), "kvm group") {
+			t.Fatalf("KVM denied (en-US) = %v", err)
+		}
+		return
 	}
 	if err := pZh.CheckWHPX(host.Report{WHPX: host.WHPXNoHypervisor}); err == nil || !strings.Contains(err.Error(), "hypervisorlaunchtype") {
 		t.Fatalf("WHPXNoHypervisor (zh-CN) = %v", err)

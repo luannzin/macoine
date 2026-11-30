@@ -82,35 +82,19 @@ type Installed struct {
 }
 
 func (r Installed) ReimsCtlPath() string {
-	name := "reims-ctl"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	return filepath.Join(r.Dir, "bin", name)
+	return filepath.Join(r.Dir, "bin", "reims-ctl"+exeSuffix())
 }
 
 func (r Installed) ReimsUtilPath() string {
-	name := "reims-util"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	return filepath.Join(r.Dir, "bin", name)
+	return filepath.Join(r.Dir, "bin", "reims-util"+exeSuffix())
 }
 
 func (r Installed) QemuPath() string {
-	name := "qemu-system-x86_64"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	return filepath.Join(r.Dir, "qemu", "bin", name)
+	return filepath.Join(r.Dir, "qemu", "bin", "qemu-system-x86_64"+exeSuffix())
 }
 
 func (r Installed) QemuImgPath() string {
-	name := "qemu-img"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	return filepath.Join(r.Dir, "qemu", "bin", name)
+	return filepath.Join(r.Dir, "qemu", "bin", "qemu-img"+exeSuffix())
 }
 
 // List returns all valid portable runtimes installed under cfg.RuntimesDir().

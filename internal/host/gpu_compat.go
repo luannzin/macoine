@@ -3,6 +3,7 @@ package host
 import (
 	"fmt"
 	"regexp"
+	goruntime "runtime"
 	"strings"
 )
 
@@ -177,13 +178,14 @@ func EvaluateGPUCompat(g GPUInfo, probe *VulkanDeviceProbe) GPUInfo {
 		}
 	}
 
-	if isAMDLegacyVegaOrPolaris(g.VendorID, g.DeviceID, g.Name) {
+	// Both warnings are about Windows' AMD driver (Adrenalin); Linux runs RADV.
+	if goruntime.GOOS == "windows" && isAMDLegacyVegaOrPolaris(g.VendorID, g.DeviceID, g.Name) {
 		g.Compat = GPUCompatWarn
 		g.CompatCode = "amd_legacy_win_driver"
 		g.CompatDetail = "steelbrain/reims-vgpu#181"
 		return g
 	}
-	if isAMDRDNA2DeviceLost(g.VendorID, g.DeviceID) {
+	if goruntime.GOOS == "windows" && isAMDRDNA2DeviceLost(g.VendorID, g.DeviceID) {
 		g.Compat = GPUCompatWarn
 		g.CompatCode = "amd_rdna2_device_lost"
 		g.CompatDetail = "steelbrain/reims-vgpu#173"

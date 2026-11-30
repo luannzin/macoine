@@ -33,6 +33,11 @@
   "doctor.whpx.no_hv": "已加载 WinHvPlatform.dll，但未检测到虚拟化（请在 BIOS 开启 VT-x/AMD-V）",
   "doctor.whpx.missing": "未启用（请点击一键启用 HypervisorPlatform 并重启 Windows）",
   "doctor.whpx.unsupported": "非 Windows 宿主（当前处于跨平台开发模式）",
+  "doctor.kvm": "KVM (/dev/kvm)",
+  "doctor.kvm.ok": "可用（/dev/kvm 可读写打开）",
+  "doctor.kvm.no_hv": "没有 /dev/kvm：请在固件中开启 VT-x/AMD-V 并加载 kvm 模块",
+  "doctor.kvm.missing": "/dev/kvm 存在，但当前用户无权打开（sudo usermod -aG kvm $USER，然后重新登录）",
+  "doctor.runtime_checks": "运行时检查（reims-ctl doctor）",
   "doctor.gpu": "Vulkan 显卡列表",
   "doctor.gpu.none": "未检测到已注册的 Vulkan ICD 显卡驱动",
   "doctor.gpu.recommended": "推荐",
@@ -227,6 +232,8 @@
   "err.whpx_missing": "未启用 Windows 虚拟机监控程序平台（WHPX）。在「宿主机」页启用 WHPX 并重启 Windows 后再启动虚拟机",
   "err.whpx_no_hypervisor": "Windows Hypervisor 虚拟化引擎未激活（与磁盘空间无关）。确认 BIOS 已开启 Intel VT-x / AMD SVM，在「宿主机」页启用 WHPX，以管理员运行 bcdedit /set hypervisorlaunchtype auto，然后重启 Windows",
   "err.whpx_unsupported": "当前系统不支持 Windows 虚拟机监控程序平台（WHPX），需要 Windows 10 1803 或更高版本",
+  "err.kvm_missing": "当前用户无权打开 /dev/kvm。请将自己加入 kvm 组（sudo usermod -aG kvm $USER），重新登录后再启动虚拟机",
+  "err.kvm_no_hypervisor": "此宿主机没有 /dev/kvm。请在固件中开启 Intel VT-x / AMD-V 并加载 kvm 模块（kvm_intel 或 kvm_amd）后再启动虚拟机",
   "installer.paused": {
     "message": "已暂停。再次运行 `reims-go installer download {ver}` 会从中断处继续。",
     "$params": [

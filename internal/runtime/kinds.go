@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -13,6 +14,14 @@ import (
 )
 
 var reRuntimeKind = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+
+// exeSuffix is what the runtime's executables end with on this OS.
+func exeSuffix() string {
+	if runtime.GOOS == "windows" {
+		return ".exe"
+	}
+	return ""
+}
 
 const (
 	// DefaultKind is the built-in macOS vGPU runtime kind.
@@ -49,7 +58,7 @@ func NewKindRegistry() *KindRegistry {
 		Name:              plugin.LocalizedText{ZhCN: "Reims vGPU 运行时", EnUS: "Reims vGPU Runtime"},
 		NameZh:            "Reims vGPU 运行时",
 		NameEn:            "Reims vGPU Runtime",
-		RequiredFiles:     []string{"bin/reims-ctl.exe", "qemu/bin/qemu-system-x86_64.exe"},
+		RequiredFiles:     []string{"bin/reims-ctl" + exeSuffix(), "qemu/bin/qemu-system-x86_64" + exeSuffix()},
 		DefaultAPIVersion: DefaultRuntimeAPI,
 		Builtin:           true,
 		PluginID:          "builtin.runtime.reims-vgpu",

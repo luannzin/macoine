@@ -24,6 +24,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"sort"
 	"strings"
 	"time"
@@ -42,6 +43,20 @@ const (
 )
 
 var errRateLimited = errors.New("GitHub API rate limit reached")
+
+// runtimePlatform is this OS's tag in runtime archive names
+// (scripts/build-runtime-linux.sh writes the Linux one); tests pin it.
+var runtimePlatform = func() string {
+	if goruntime.GOOS == "linux" {
+		return "linux-x64"
+	}
+	return "win-x64"
+}()
+
+// archiveAsset names this OS's runtime archive in the release of commit.
+func archiveAsset(commit string) string {
+	return "reims-runtime-" + runtimePlatform + "-" + commit + ".tar.zst"
+}
 
 const (
 	ChannelStable = "stable"
@@ -202,7 +217,7 @@ func (s Source) ListRemote(ctx context.Context, includeAlpha bool) ([]Remote, er
 		}
 		for _, a := range r.Assets {
 			switch {
-			case a.Name == "reims-runtime-win-x64-"+commit+".tar.zst":
+			case a.Name == archiveAsset(commit):
 				rem.ArchiveName, rem.ArchiveURL, rem.ArchiveSize = a.Name, a.URL, a.Size
 			case a.Name == sumsAsset:
 				rem.SumsURL = a.URL
@@ -341,7 +356,7 @@ func (s Source) listRemoteWeb(ctx context.Context, includeAlpha bool) ([]Remote,
 			name := path.Base(href)
 			dl := web + href
 			switch {
-			case name == "reims-runtime-win-x64-"+commit+".tar.zst":
+			case name == archiveAsset(commit):
 				rem.ArchiveName, rem.ArchiveURL = name, dl
 			case name == sumsAsset:
 				rem.SumsURL = dl
