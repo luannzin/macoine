@@ -78,8 +78,10 @@ With the VM stopped:
 
 ## Displays
 
-- `macoine vm set --displays 2 <vm>`: macOS gets two displays, each in its own window; display
-  *i* opens on host screen *i*. Drag a window to another screen at any time.
-- `--borderless true`: each window fills its screen, like a native full-screen Mac.
+- `macoine vm set --displays 2 --borderless true <vm>`: macOS gets two displays, each full screen
+  on its own host screen (display *i* on screen *i*), like a Mac with two monitors.
+- Without `--borderless`, each display is a window. On Wayland the compositor places windows, not
+  the app, so they all open on one screen: drag one to the other screen (GNOME: Super+Shift+→).
+- Arrange the two displays as they sit on your desk in macOS's System Settings → Displays.
 
 The same settings are in the window's VM settings (Compute, Display, Storage).

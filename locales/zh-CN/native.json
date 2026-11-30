@@ -165,6 +165,12 @@
       "name"
     ]
   },
+  "cli.wayland_displays_hint": {
+    "message": "提示：在 Wayland 下，窗口模式的多个显示器都会打开在同一块屏幕上（由合成器摆放）。要让每块屏幕各显示一个并全屏：macoine vm set --borderless true {name}",
+    "$params": [
+      "name"
+    ]
+  },
   "vm.resize.stop_first": {
     "message": "请先停止 {name} 再扩容虚拟磁盘",
     "$params": [

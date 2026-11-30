@@ -554,6 +554,14 @@ func cmdVM(cfg *config.Config, loc i18n.Locale, args []string, viaWindow bool) e
 			if err := client.Set(ctx, setOpts, os.Stdout, os.Stderr); err != nil {
 				return err
 			}
+			// Wayland lets no client place a windowed window: GNOME stacks
+			// every display's window on one screen. Only borderless ones go
+			// to their own screens.
+			if goruntime.GOOS == "linux" && os.Getenv("WAYLAND_DISPLAY") != "" {
+				if d, err := client.Show(ctx, setOpts.Name); err == nil && d.Displays > 1 && !d.Borderless {
+					fmt.Fprintln(os.Stderr, i18n.T(loc, "cli.wayland_displays_hint", setOpts.Name))
+				}
+			}
 		}
 		if setOpts.GuestLang != "" {
 			d, err := client.Show(ctx, setOpts.Name)

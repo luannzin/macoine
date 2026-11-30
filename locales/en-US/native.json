@@ -165,6 +165,12 @@
       "name"
     ]
   },
+  "cli.wayland_displays_hint": {
+    "message": "Note: on Wayland, windowed displays all open on one screen (the compositor places them). For one display on each screen, full screen: macoine vm set --borderless true {name}",
+    "$params": [
+      "name"
+    ]
+  },
   "vm.resize.stop_first": {
     "message": "stop {name} before resizing its disk",
     "$params": [
