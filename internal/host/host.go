@@ -100,6 +100,10 @@ type Report struct {
 	FullscreenHiDPI           bool             `json:"fullscreen_hidpi"`               // a borderless window on the primary screen is HiDPI
 	ProcessorScheduling       string           `json:"processor_scheduling,omitempty"` // "programs" or "background" (scheduling.go)
 	Audio                     AudioInfo        `json:"audio"`
+	// TSCUnstable: the Linux kernel took the TSC out of its clocksources. KVM
+	// then gives each vCPU its own TSC offset and a macOS guest with more than
+	// one vCPU panics as it boots ("Non-monotonic time", sched_prim.c).
+	TSCUnstable bool `json:"tsc_unstable,omitempty"`
 }
 
 // ClassifyGPU distinguishes discrete, integrated, and virtual display adapters

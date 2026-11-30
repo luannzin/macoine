@@ -193,6 +193,13 @@ func cmdDoctor(cfg *config.Config, loc i18n.Locale, args []string) error {
 		hvKey = "doctor." + hv + ".missing"
 	}
 	fmt.Printf("%-36s: %s\n", i18n.T(loc, "doctor."+hv), i18n.T(loc, hvKey))
+	if goruntime.GOOS == "linux" {
+		tscKey := "doctor.tsc.ok"
+		if rep.TSCUnstable {
+			tscKey = "err.tsc_unstable"
+		}
+		fmt.Printf("%-36s: %s\n", i18n.T(loc, "doctor.tsc"), i18n.T(loc, tscKey))
+	}
 
 	if len(rep.GPUs) == 0 {
 		fmt.Printf("%-36s: %s\n", i18n.T(loc, "doctor.gpu"), i18n.T(loc, "doctor.gpu.none"))

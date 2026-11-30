@@ -62,6 +62,9 @@ func (p *Prep) CheckWHPX(rep host.Report) error {
 		// own preflight checks the rest (kernel, udmabuf) at start.
 		switch rep.WHPX {
 		case host.WHPXReady:
+			if rep.TSCUnstable {
+				return fmt.Errorf("%s", i18n.T(p.cfg.Locale, "err.tsc_unstable"))
+			}
 			return nil
 		case host.WHPXNoHypervisor:
 			return fmt.Errorf("%s", i18n.T(p.cfg.Locale, "err.kvm_no_hypervisor"))

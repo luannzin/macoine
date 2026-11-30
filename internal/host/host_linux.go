@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -56,6 +57,9 @@ func Inspect(dataRoot string) Report {
 	}
 	rep.GPUs = ProbeVulkanGPUs()
 	rep.RecommendedGPU = PickRecommendedGPU(rep.GPUs)
+	if b, err := os.ReadFile("/sys/devices/system/clocksource/clocksource0/available_clocksource"); err == nil {
+		rep.TSCUnstable = !slices.Contains(strings.Fields(string(b)), "tsc")
+	}
 	return rep
 }
 

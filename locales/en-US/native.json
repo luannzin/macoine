@@ -38,6 +38,8 @@
   "doctor.kvm.no_hv": "No /dev/kvm: enable VT-x/AMD-V in the firmware and load the kvm module",
   "doctor.kvm.missing": "/dev/kvm exists, but this user may not open it (sudo usermod -aG kvm $USER, then log in again)",
   "doctor.runtime_checks": "Runtime checks (reims-ctl doctor)",
+  "doctor.tsc": "Host TSC",
+  "doctor.tsc.ok": "Stable (a clocksource the VM's CPUs share)",
   "doctor.gpu": "Vulkan GPUs",
   "doctor.gpu.none": "No registered Vulkan ICD driver found",
   "doctor.gpu.recommended": "Recommended",
@@ -233,6 +235,7 @@
   "err.whpx_no_hypervisor": "Windows Hypervisor is not active (unrelated to disk space). Ensure Intel VT-x / AMD SVM is enabled in BIOS, enable WHPX on the Host page, run `bcdedit /set hypervisorlaunchtype auto` as Administrator, and restart Windows",
   "err.whpx_unsupported": "Windows Hypervisor Platform (WHPX) is not supported on this OS; Windows 10 1803 or newer is required",
   "err.kvm_missing": "This user may not open /dev/kvm. Add yourself to the kvm group (sudo usermod -aG kvm $USER), log in again, then start the VM",
+  "err.tsc_unstable": "Linux marked this host's TSC unstable at boot, so KVM can't keep the VM's CPUs in step and macOS panics as it starts (\"Non-monotonic time\"). Add tsc=nowatchdog to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub, run sudo update-grub, and restart Linux",
   "err.kvm_no_hypervisor": "This host has no /dev/kvm. Enable Intel VT-x / AMD-V in the firmware and load the kvm module (kvm_intel or kvm_amd), then start the VM",
   "installer.paused": {
     "message": "Paused. Run `reims-go installer download {ver}` again to continue where it stopped.",

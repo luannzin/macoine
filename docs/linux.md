@@ -52,6 +52,16 @@ build/bin/macoine                            # the window
 
 `REIMS_GO_DATA_ROOT` picks the data folder (VMs, runtimes, downloads).
 
+## macOS restarts "because of a problem" as it boots
+
+If the host's kernel marks its TSC unstable at boot (`journalctl -k | grep -i tsc` shows
+"Marking TSC unstable", and the clocksource is `hpet`), KVM can't keep the VM's CPUs in step and
+macOS panics half a second into every boot with "Non-monotonic time". On laptops with an invariant
+TSC (`constant_tsc nonstop_tsc` in `/proc/cpuinfo`) this is usually the clocksource watchdog
+misreading the HPET early in boot, so it comes and goes between boots. `macoine doctor` shows it,
+and `vm start` refuses until it is fixed: add `tsc=nowatchdog` to `GRUB_CMDLINE_LINUX_DEFAULT` in
+`/etc/default/grub`, run `sudo update-grub` and restart Linux.
+
 ## Speed
 
 With the VM stopped:

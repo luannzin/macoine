@@ -28,6 +28,9 @@ func TestCheckWHPX(t *testing.T) {
 		if err := pEn.CheckWHPX(host.Report{WHPX: host.WHPXMissing}); err == nil || !strings.Contains(err.Error(), "kvm group") {
 			t.Fatalf("KVM denied (en-US) = %v", err)
 		}
+		if err := pEn.CheckWHPX(host.Report{WHPX: host.WHPXReady, TSCUnstable: true}); err == nil || !strings.Contains(err.Error(), "tsc=nowatchdog") {
+			t.Fatalf("unstable TSC (en-US) = %v", err)
+		}
 		return
 	}
 	if err := pZh.CheckWHPX(host.Report{WHPX: host.WHPXNoHypervisor}); err == nil || !strings.Contains(err.Error(), "hypervisorlaunchtype") {
