@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Quick A/B benchmark of a running macOS guest over SSH (no sudo in the guest).
 #
-#   scripts/bench-macos-guest.sh [user@host] [port]     (default luan@127.0.0.1 2222)
+#   scripts/bench-macos-guest.sh [user@host] [port]     (default $USER@127.0.0.1 2222)
 #
 # Needs Remote Login on in the guest and key login (ssh-copy-id -p PORT USER@HOST).
 # Prints one line per test; run it before and after a change, same VM, same load.
 set -euo pipefail
-TARGET=${1:-luan@127.0.0.1}
+TARGET=${1:-$USER@127.0.0.1}
 PORT=${2:-2222}
 KEY=${MACOINE_VM_KEY:-$HOME/.ssh/macoine_vm}
 ssh -i "$KEY" -p "$PORT" -o BatchMode=yes "$TARGET" 'bash -s' <<'EOF'

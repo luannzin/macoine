@@ -42,7 +42,22 @@ PATH=/usr/lib/go-1.26/bin:$PATH go build       # ./macoine
 
 Install macOS in the VM's window: Disk Utility, View → Show All Devices, erase the ~137 GB
 **QEMU NVMe Ctrl Media** as APFS (GUID), then Reinstall macOS. Afterwards
-`./macoine ctl eject mac`.
+`./macoine ctl eject mac`. In Setup Assistant, answer Screen Time with **Set Up Later**: its
+Continue spun forever here, at every login, until that pane was done.
+
+Then set macOS up for the VM, over SSH: turn on Remote Login in macOS (System Settings → General
+→ Sharing), and from Linux:
+
+```sh
+ssh-keygen -t ed25519 -N '' -f ~/.ssh/macoine_vm      # once
+ssh-copy-id -i ~/.ssh/macoine_vm -p 2222 USER@127.0.0.1
+scripts/tune-macos-guest.sh USER@127.0.0.1             # USER: macOS's short account name
+```
+
+It turns on Reduce Transparency and Reduce Motion (the host's GPU draws every blur and animation
+through a Metal-to-Vulkan translation), turns off idle sleep, standby and Power Nap (the VM has no
+ACPI S3: idle sleep only reaches a dark wake), and turns off automatic installs of macOS updates:
+reims-vgpu's guest drivers support the releases upstream has tested, so update once it does.
 
 `macoine start` sizes the VM for a desktop each time, undoing the macOS entry's settings, which
 need the entry's 1 GiB pages and isolated CPUs; `macoine ctl start` starts it as last set.
@@ -52,7 +67,7 @@ need the entry's 1 GiB pages and isolated CPUs; `macoine ctl start` starts it as
 ```sh
 sudo apt install sway passt brightnessctl
 ./macoine mode install     # one sudo prompt: "macOS (macoine)" joins the boot menu
-./macoine mode boot        # restart into macOS once (or pick it in the menu)
+./macoine mode boot        # restart into macOS once, through the desktop's Restart (or pick it in the menu)
 ./macoine mode status
 ./macoine mode remove      # one sudo prompt: the boot menu is Linux's alone again
 ```

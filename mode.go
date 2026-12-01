@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -56,7 +57,10 @@ func mode(args []string) error {
 	case "remove":
 		return sudoSelf("system-remove")
 	case "boot":
-		return sudoSelf("system-boot")
+		if err := sudoSelf("system-boot"); err != nil {
+			return err
+		}
+		return restart()
 	case "status":
 		return modeStatus()
 	case "run": // the entry's session runs this
@@ -262,8 +266,18 @@ func systemBoot() error {
 	if _, err := os.Stat(grubFile); err != nil {
 		return errors.New("no macOS entry: macoine mode install first")
 	}
-	if err := run("grub-reboot", entryID); err != nil {
-		return err
+	return run("grub-reboot", entryID)
+}
+
+// restart restarts as the user, the way the desktop's own menu does: GNOME asks
+// its apps to save their work first, and a root systemctl reboot is refused
+// while its session holds that off.
+func restart() error {
+	fmt.Println("The next boot starts macOS, once; restarting. (Cancel it, and the next restart still does.)")
+	if strings.Contains(os.Getenv("XDG_CURRENT_DESKTOP"), "GNOME") {
+		if _, err := exec.LookPath("gnome-session-quit"); err == nil {
+			return run("gnome-session-quit", "--reboot")
+		}
 	}
 	return run("systemctl", "reboot")
 }
@@ -316,6 +330,18 @@ func gttUsedGiB() float64 {
 func modeRun(args []string) error {
 	if len(args) != 1 {
 		return errors.New("mode run VM")
+	}
+	// reims-ctl gives QEMU a systemd user scope of its own, where protect sets
+	// its RAM and CPU priority, only when its caller runs under the user's
+	// manager. The entry's session runs outside it, in logind's session scope,
+	// so mode run moves into a scope there first, where a trial one shows the
+	// manager takes it (else QEMU stays in the session's cgroup, unprotected).
+	if os.Getenv("MACOINE_SCOPE") == "" && exec.Command("systemd-run", "--user", "--scope", "--quiet", "true").Run() == nil {
+		sr, _ := exec.LookPath("systemd-run")
+		self, _ := os.Executable()
+		// Returns only where it fails: then the VM starts from here, unscoped.
+		_ = syscall.Exec(sr, []string{sr, "--user", "--scope", "--quiet", self, "mode", "run", args[0]},
+			append(os.Environ(), "MACOINE_SCOPE=1"))
 	}
 	pid, err := startVM(args[0])
 	if err != nil {
