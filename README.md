@@ -91,9 +91,11 @@ The entry boots the same kernel into a Linux that runs nothing but the VM:
   undo the performance governor). They are back at the next Linux boot.
 - **GPU**: no desktop, no compositing: sway shows macOS's displays full screen, one per screen
   (display *i* on screen *i*, the built-in one first), and the GPU runs its full-screen 3D power
-  profile. The entry counts the screens sway has as it starts, waiting up to 8 s for those
-  `install` saw (an HDMI screen can come up seconds after sway does); a screen plugged in later
-  needs the next boot.
+  profile. The entry counts the screens sway has as it starts, waiting up to 5 s for those
+  `install` saw (an HDMI screen can come up seconds after sway does, and one unplugged since
+  costs those 5 s); a screen plugged in later needs the next boot.
+- If sway can't start (twice here it found the GPU still taken as the boot splash quit), the
+  session tries again, and after 5 failures in a minute restarts the PC, into Linux.
 - **Network**: passt instead of QEMU's built-in SLIRP: 3.2–3.4 Gbit/s host to guest here.
 - The VM's RAM never goes to swap or zram, its CPU time comes first, and the OOM killer takes
   other processes before it.

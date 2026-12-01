@@ -84,6 +84,7 @@ func TestGrubScriptMakesAValidEntry(t *testing.T) {
 func TestSessionAndSway(t *testing.T) {
 	u := sessionUnit("luan", "/home/luan/.config/macoine/sway.conf")
 	for _, s := range []string{"User=luan\n", "PAMName=login\n", "TTYPath=/dev/tty1\n", "OOMScoreAdjust=-500\n",
+		"Restart=on-failure\n", "StartLimitAction=reboot\n", "plymouth deactivate",
 		`echo performance > "$$p/scaling_governor"`, `echo 1 > "$$d/pp_power_profile_mode"`,
 		"ExecStart=/usr/bin/sway -c /home/luan/.config/macoine/sway.conf\n"} {
 		if !strings.Contains(u, s) {

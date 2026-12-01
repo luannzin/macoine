@@ -366,8 +366,9 @@ func modeRun(args []string) error {
 	}
 	// QEMU's display count is fixed as it starts, and a screen can come up
 	// seconds after sway does: an HDMI one here 2 s later, past a count of
-	// Linux's connected screens that missed it.
-	outs := settleScreens(slices.Concat(args[1:], screens()), 8*time.Second)
+	// Linux's connected screens that missed it. A screen install saw that is
+	// unplugged now costs the whole wait.
+	outs := settleScreens(slices.Concat(args[1:], screens()), 5*time.Second)
 	outs = outs[:min(len(outs), 4)]
 	if err := placeWindows(outs); err != nil {
 		fmt.Fprintln(os.Stderr, "macoine:", err)
@@ -651,13 +652,25 @@ AllowIsolate=yes
 // an APU's power from its CPU cores). Nothing puts them back: the entry always
 // ends in a power-off or a restart. The kernel's OOM killer takes other
 // processes before sway and the VM it starts.
+//
+// sway needs the GPU to itself, and twice here a boot's sway found it taken
+// ("Could not take device: Device or resource busy") with the splash's quit
+// just done: so the splash is told to let go of the screen first, as display
+// managers do, and given 5 s to exit. A sway that fails anyway is started
+// again; one that fails 5 times in a minute restarts the PC, into Linux, in
+// place of leaving the splash's last frame on the screen.
 func sessionUnit(user, swayConf string) string {
 	return fmt.Sprintf(`[Unit]
 Description=macOS session (macoine)
 After=systemd-user-sessions.service plymouth-quit-wait.service getty@tty1.service
 Conflicts=getty@tty1.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+StartLimitAction=reboot
 
 [Service]
+Restart=on-failure
+RestartSec=1
 User=%s
 PAMName=login
 TTYPath=/dev/tty1
@@ -671,6 +684,7 @@ UtmpIdentifier=tty1
 UtmpMode=user
 Environment=XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway
 OOMScoreAdjust=-500
+ExecStartPre=+-/bin/sh -c 'plymouth deactivate 2>/dev/null; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do pidof plymouthd >/dev/null || exit 0; sleep 0.25; done'
 ExecStartPre=+-/bin/sh -c 'for p in /sys/devices/system/cpu/cpufreq/policy*; do echo performance > "$$p/scaling_governor"; echo performance > "$$p/energy_performance_preference"; done 2>/dev/null'
 ExecStartPre=+-/bin/sh -c 'for d in /sys/class/drm/card*/device; do [ -e "$$d/pp_power_profile_mode" ] || continue; echo manual > "$$d/power_dpm_force_performance_level" && echo 1 > "$$d/pp_power_profile_mode" || echo auto > "$$d/power_dpm_force_performance_level"; done 2>/dev/null'
 ExecStart=/usr/bin/sway -c %s
