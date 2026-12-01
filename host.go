@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 func doctor() error {
@@ -25,8 +26,54 @@ func doctor() error {
 	line(tsc == "", "tsc", or(tsc, "stable: the VM's CPUs share one clock"))
 	k := newestKernel(7, 2)
 	line(k != "", "kernel for the macOS entry", or(k, "none installed is 7.2 or later (Ubuntu 26.04: sudo apt install linux-oem-26.04b)"))
+	for _, n := range speedNotes() {
+		fmt.Printf("note %s\n", n)
+	}
 	fmt.Println("reims-ctl doctor:")
 	return ctl("doctor")
+}
+
+// speedNotes are what on this host costs the VM speed or a clean start, each
+// with what to do; none of them stops it.
+func speedNotes() []string {
+	var notes []string
+	thp := readTrim("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
+	if strings.Contains(thp, "[never]") {
+		notes = append(notes, "transparent huge pages: shmem_enabled is never, so the guest's RAM gets 2 MiB pages "+
+			"only from QEMU's MADV_COLLAPSE as it starts, which a busy desktop's fragmented memory fails "+
+			"(its log says how much it got): scripts/host-tune.sh thp sets advise")
+	}
+	if _, err := os.Stat("/usr/bin/Xwayland"); err != nil {
+		notes = append(notes, "no Xwayland: sway 1.10 lacks fifo-v1, so SDL opens the VM's windows through X11 (sudo apt install xwayland)")
+	}
+	if os.Getenv("XDG_SESSION_TYPE") == "wayland" && strings.Contains(os.Getenv("XDG_CURRENT_DESKTOP"), "GNOME") {
+		if plugins, _ := filepath.Glob("/usr/lib/*/libdecor/plugins-1/*.so"); len(plugins) > 0 &&
+			!slices.ContainsFunc(plugins, func(p string) bool { return !strings.Contains(filepath.Base(p), "gtk") }) {
+			notes = append(notes, "GNOME Wayland with libdecor's GTK plugin alone: QEMU aborts as SDL's Wayland window opens; "+
+				"macoine start opens it through XWayland (SDL_VIDEODRIVER=x11)")
+		}
+	}
+	if cpuFlag("avic") && !cpuFlag("x2avic") && readTrim("/sys/module/kvm_amd/parameters/avic") == "N" {
+		notes = append(notes, "AVIC: this CPU has it (xAPIC only, no x2AVIC) and KVM has it off; untested with macOS guests, "+
+			"scripts/host-tune.sh avic on turns it on for an A/B")
+	}
+	var st syscall.Statfs_t
+	if syscall.Statfs(dataRoot(), &st) == nil && st.Blocks > 0 && st.Bavail*100/st.Blocks < 15 {
+		notes = append(notes, fmt.Sprintf("the VM's disk is on a filesystem %d%% full: an SSD's writes slow down as its free space goes",
+			100-st.Bavail*100/st.Blocks))
+	}
+	return notes
+}
+
+// cpuFlag says whether /proc/cpuinfo's first CPU lists the flag.
+func cpuFlag(flag string) bool {
+	b, _ := os.ReadFile("/proc/cpuinfo")
+	for _, l := range strings.Split(string(b), "\n") {
+		if k, v, ok := strings.Cut(l, ":"); ok && strings.TrimSpace(k) == "flags" {
+			return slices.Contains(strings.Fields(v), flag)
+		}
+	}
+	return false
 }
 
 // or is a, else (where a is its type's zero) b.
