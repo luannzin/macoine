@@ -1,11 +1,16 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // This laptop: 28083064 kB (26.8 GiB), 8 cores of 2 threads numbered 2k, 2k+1.
@@ -103,9 +108,7 @@ func TestSessionAndSway(t *testing.T) {
 	}
 	c := swayConf("/home/luan/.local/bin/macoine", "tahoe", []string{"eDP-1", "HDMI-A-1"})
 	for _, s := range []string{
-		`for_window [title="^Reims vGPU( —.*)?$"] move to output eDP-1, fullscreen enable`,
-		`for_window [title="^Reims vGPU .port 1."] move to output HDMI-A-1, fullscreen enable`,
-		"exec /home/luan/.local/bin/macoine mode run tahoe\n",
+		"exec /home/luan/.local/bin/macoine mode run tahoe eDP-1 HDMI-A-1\n",
 		"bindsym --locked XF86MonBrightnessUp exec brightnessctl set 5%+\n",
 		"bindsym --locked XF86AudioRaiseVolume exec wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+\n",
 	} {
@@ -113,4 +116,107 @@ func TestSessionAndSway(t *testing.T) {
 			t.Errorf("sway config lacks %q:\n%s", s, c)
 		}
 	}
+	if strings.Contains(c, "for_window") {
+		t.Errorf("sway config places windows itself:\n%s", c)
+	}
+}
+
+// The entry's boot, in a headless sway: the second screen comes up a second
+// after the entry starts waiting, and each display's window, an X11 one titled
+// as reims-vgpu's SDL3 windows are, opens full screen on its own screen. Needs
+// sway, swaymsg, Xwayland and zenity.
+func TestWindowsGoFullScreenOnTheirScreens(t *testing.T) {
+	for _, tool := range []string{"sway", "swaymsg", "Xwayland", "zenity"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip("needs " + tool)
+		}
+	}
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "sway.conf")
+	if err := os.WriteFile(conf, []byte("xwayland enable\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(dir, "sway.sock")
+	t.Setenv("SWAYSOCK", sock)
+	sway := exec.Command("sway", "-c", conf)
+	sway.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+dir, "WLR_BACKENDS=headless",
+		"WLR_HEADLESS_OUTPUTS=1", "WLR_LIBINPUT_NO_DEVICES=1", "WLR_RENDERER=pixman")
+	if err := sway.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sway.Process.Kill(); _ = sway.Wait() }()
+	for i := 0; exec.Command("swaymsg", "-t", "get_version").Run() != nil; i++ {
+		if i == 40 {
+			t.Fatal("sway never answered")
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if outs := settleScreens([]string{"HEADLESS-1"}, 10*time.Second); !slices.Equal(outs, []string{"HEADLESS-1"}) {
+		t.Fatalf("sway's screens = %v", outs)
+	}
+
+	go func() {
+		time.Sleep(time.Second)
+		_ = exec.Command("swaymsg", "create_output").Run()
+	}()
+	start := time.Now()
+	outs := settleScreens([]string{"HEADLESS-1", "HEADLESS-2"}, 8*time.Second)
+	if !slices.Equal(outs, []string{"HEADLESS-1", "HEADLESS-2"}) || time.Since(start) > 4*time.Second {
+		t.Fatalf("settled on %v after %v", outs, time.Since(start))
+	}
+	if err := placeWindows(outs); err != nil {
+		t.Fatal(err)
+	}
+	// Both open on the screen in focus, the second here: one of them must move.
+	if err := exec.Command("swaymsg", "focus output HEADLESS-2").Run(); err != nil {
+		t.Fatal(err)
+	}
+	for _, title := range []string{"Reims vGPU (port 1) — input capture off", "Reims vGPU — input capture off"} {
+		if err := exec.Command("swaymsg", fmt.Sprintf("exec env GDK_BACKEND=x11 zenity --info --title '%s' --text x", title)).Run(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := map[string]string{"Reims vGPU — input capture off": "HEADLESS-1", "Reims vGPU (port 1) — input capture off": "HEADLESS-2"}
+	var got map[string]string
+	for range 40 {
+		if got = fullScreenWindows(t); maps.Equal(got, want) {
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	t.Fatalf("full-screen windows by screen = %v, want %v", got, want)
+}
+
+// fullScreenWindows is each full-screen window's title and its screen.
+func fullScreenWindows(t *testing.T) map[string]string {
+	b, err := exec.Command("swaymsg", "-r", "-t", "get_tree").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	type node struct {
+		Type           string `json:"type"`
+		Name           string `json:"name"`
+		FullscreenMode int    `json:"fullscreen_mode"`
+		Nodes          []node `json:"nodes"`
+		FloatingNodes  []node `json:"floating_nodes"`
+	}
+	var root node
+	if err := json.Unmarshal(b, &root); err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]string{}
+	var walk func(n node, output string)
+	walk = func(n node, output string) {
+		if n.Type == "output" {
+			output = n.Name
+		}
+		if strings.HasSuffix(n.Type, "con") && n.FullscreenMode == 1 { // a workspace says 1 too
+			found[n.Name] = output
+		}
+		for _, c := range slices.Concat(n.Nodes, n.FloatingNodes) {
+			walk(c, output)
+		}
+	}
+	walk(root, "")
+	return found
 }

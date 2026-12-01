@@ -181,6 +181,10 @@ func modeInstall(args []string) error {
 	if err != nil {
 		return err
 	}
+	if current(systemFiles(u.Username, conf, p.kernelArgs())) {
+		fmt.Printf("macOS entry for %s: up to date (%s refreshed; the system files were already right)\n", vm, conf)
+		return nil
+	}
 	fmt.Printf("\nmacOS entry for %s: %d GiB on 1 GiB pages, %d vCPUs on host CPUs %s; Linux keeps the rest.\n"+
 		"Kernel command line: %s\nsudo now writes %s, %s and %s, then runs update-grub.\n\n",
 		vm, p.MemGiB, p.vcpus(), or(cpuList(p.CPUs), "shared"), p.kernelArgs(), grubFile, targetFile, sessionFile)
@@ -218,19 +222,35 @@ func copySelf(dst string) error {
 	return os.Rename(dst+".new", dst)
 }
 
+type sysFile struct {
+	path, text string
+	perm       os.FileMode
+}
+
+// systemFiles are what system-install writes.
+func systemFiles(user, swayConf, kernelArgs string) []sysFile {
+	return []sysFile{
+		{grubFile, grubScript(kernelArgs), 0o755},
+		{targetFile, targetUnit, 0o644},
+		{sessionFile, sessionUnit(user, swayConf), 0o644},
+	}
+}
+
+// current is whether each file already holds its text.
+func current(files []sysFile) bool {
+	for _, f := range files {
+		if b, err := os.ReadFile(f.path); err != nil || string(b) != f.text {
+			return false
+		}
+	}
+	return true
+}
+
 func systemInstall(args []string) error {
 	if len(args) != 3 {
 		return errors.New("mode system-install USER SWAY_CONF KERNEL_ARGS")
 	}
-	files := []struct {
-		path, text string
-		perm       os.FileMode
-	}{
-		{grubFile, grubScript(args[2]), 0o755},
-		{targetFile, targetUnit, 0o644},
-		{sessionFile, sessionUnit(args[0], args[1]), 0o644},
-	}
-	for _, f := range files {
+	for _, f := range systemFiles(args[0], args[1], args[2]) {
 		if err := os.WriteFile(f.path, []byte(f.text), f.perm); err != nil {
 			return err
 		}
@@ -326,10 +346,11 @@ func gttUsedGiB() float64 {
 
 // modeRun is the entry's session: start the VM on a display per screen, pin
 // its vCPUs to the isolated CPUs, keep its RAM out of swap, and power off when
-// macOS shuts down. A failure is shown with a way back to Linux.
+// macOS shuts down. A failure is shown with a way back to Linux. The screens
+// in args are those install saw, which the entry waits for.
 func modeRun(args []string) error {
-	if len(args) != 1 {
-		return errors.New("mode run VM")
+	if len(args) < 1 {
+		return errors.New("mode run VM [SCREEN...]")
 	}
 	// reims-ctl gives QEMU a systemd user scope of its own, where protect sets
 	// its RAM and CPU priority, only when its caller runs under the user's
@@ -340,10 +361,18 @@ func modeRun(args []string) error {
 		sr, _ := exec.LookPath("systemd-run")
 		self, _ := os.Executable()
 		// Returns only where it fails: then the VM starts from here, unscoped.
-		_ = syscall.Exec(sr, []string{sr, "--user", "--scope", "--quiet", self, "mode", "run", args[0]},
+		_ = syscall.Exec(sr, append([]string{sr, "--user", "--scope", "--quiet", self, "mode", "run"}, args...),
 			append(os.Environ(), "MACOINE_SCOPE=1"))
 	}
-	pid, err := startVM(args[0])
+	// QEMU's display count is fixed as it starts, and a screen can come up
+	// seconds after sway does: an HDMI one here 2 s later, past a count of
+	// Linux's connected screens that missed it.
+	outs := settleScreens(slices.Concat(args[1:], screens()), 8*time.Second)
+	outs = outs[:min(len(outs), 4)]
+	if err := placeWindows(outs); err != nil {
+		fmt.Fprintln(os.Stderr, "macoine:", err)
+	}
+	pid, err := startVM(args[0], max(len(outs), 1))
 	if err != nil {
 		_ = exec.Command("swaynag", "-t", "warning", "-m", "macOS did not start: "+err.Error(),
 			"-B", "Restart into Linux", "systemctl reboot").Run()
@@ -357,12 +386,68 @@ func modeRun(args []string) error {
 	}
 }
 
+// settleScreens is sway's screens, the built-in first, once every one in want
+// is among them or wait has passed (where swaymsg fails, none).
+func settleScreens(want []string, wait time.Duration) []string {
+	deadline := time.Now().Add(wait)
+	for {
+		have, err := swayOutputs()
+		missing := slices.ContainsFunc(want, func(s string) bool { return !slices.Contains(have, s) })
+		if err != nil || !missing || time.Now().After(deadline) {
+			return have
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+// swayOutputs is sway's active outputs, the built-in first.
+func swayOutputs() ([]string, error) {
+	b, err := exec.Command("swaymsg", "-r", "-t", "get_outputs").Output()
+	if err != nil {
+		return nil, err
+	}
+	var outputs []struct {
+		Name   string `json:"name"`
+		Active bool   `json:"active"`
+	}
+	if err := json.Unmarshal(b, &outputs); err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, o := range outputs {
+		if o.Active {
+			names = append(names, o.Name)
+		}
+	}
+	return builtinFirst(names), nil
+}
+
+// placeWindows has sway put display i full screen on screen i as its window
+// opens. reims-vgpu titles display 0's window "Reims vGPU" and display i's
+// "Reims vGPU (port i)", then a capture hint after " — ". Two rules a window:
+// sway 1.11 leaves a window that one rule moves to another screen ("move to
+// output X, fullscreen enable") windowed there, and won't move a full-screen one.
+func placeWindows(screens []string) error {
+	for i, s := range screens {
+		crit := `[title="^Reims vGPU( —.*)?$"]`
+		if i > 0 {
+			crit = fmt.Sprintf(`[title="^Reims vGPU .port %d."]`, i)
+		}
+		for _, r := range []string{"for_window " + crit + " move to output " + s, "for_window " + crit + " fullscreen enable"} {
+			if out, err := exec.Command("swaymsg", r).CombinedOutput(); err != nil {
+				return fmt.Errorf("swaymsg %s: %v: %s", r, err, out)
+			}
+		}
+	}
+	return nil
+}
+
 // startVM sets the VM up for the entry and starts it: its RAM is the 1 GiB
 // pages Linux set aside at boot, its vCPUs pinned to the isolated CPUs, sibling
-// threads as the guest's topology has them, and a borderless window per screen
+// threads as the guest's topology has them, and displays borderless windows
 // (and a window at all: a headless start may have left REIMS_VGPU_WINDOW=0).
 // The settings stay; macoine start puts a desktop's back.
-func startVM(vm string) (int, error) {
+func startVM(vm string, displays int) (int, error) {
 	pages, _ := strconv.Atoi(readTrim(gibPages))
 	if pages < 4 {
 		return 0, fmt.Errorf("Linux set aside %d 1 GiB pages for macOS, not the entry's hugepages=", pages)
@@ -378,7 +463,6 @@ func startVM(vm string) (int, error) {
 			pin = parseCPUList(iso)
 		}
 	}
-	displays := min(max(len(screens()), 1), 4)
 	if err := ctlQuiet("set", vm, "--memory", fmt.Sprintf("%dG", pages), "--cpus", strconv.Itoa(or(len(pin), p.vcpus())),
 		"--displays", strconv.Itoa(displays), "--borderless", "true", "--extra-args", extra,
 		"--env", "REIMS_VGPU_WINDOW="); err != nil {
@@ -593,8 +677,8 @@ ExecStart=/usr/bin/sway -c %s
 `, user, swayConf)
 }
 
-// swayConf puts display i full screen on screen i (reims-vgpu titles display 0
-// "Reims vGPU", display i "Reims vGPU (port i)") and starts the VM.
+// swayConf starts the VM, naming the screens install saw; mode run places the
+// windows on the screens sway has as it starts.
 func swayConf(bin, vm string, screens []string) string {
 	var b strings.Builder
 	b.WriteString(`# The macOS entry's session: macOS full screen on every screen, nothing else.
@@ -612,13 +696,6 @@ bindsym --locked XF86AudioMicMute exec wpctl set-mute @DEFAULT_AUDIO_SOURCE@ tog
 bindsym --locked XF86MonBrightnessUp exec brightnessctl set 5%+
 bindsym --locked XF86MonBrightnessDown exec brightnessctl set 5%-
 `)
-	for i, s := range screens {
-		title := "^Reims vGPU( —.*)?$"
-		if i > 0 {
-			title = fmt.Sprintf("^Reims vGPU .port %d.", i)
-		}
-		fmt.Fprintf(&b, "for_window [title=\"%s\"] move to output %s, fullscreen enable\n", title, s)
-	}
-	fmt.Fprintf(&b, "exec %s mode run %s\n", bin, vm)
+	fmt.Fprintf(&b, "exec %s\n", strings.Join(append([]string{bin, "mode", "run", vm}, screens...), " "))
 	return b.String()
 }

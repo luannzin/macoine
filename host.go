@@ -139,11 +139,16 @@ func screens() []string {
 			out = append(out, name)
 		}
 	}
+	return builtinFirst(out)
+}
+
+// builtinFirst puts a laptop's built-in panel before the other screens.
+func builtinFirst(names []string) []string {
 	builtin := func(n string) bool {
 		return strings.HasPrefix(n, "eDP") || strings.HasPrefix(n, "LVDS") || strings.HasPrefix(n, "DSI")
 	}
-	sort.SliceStable(out, func(i, j int) bool { return builtin(out[i]) && !builtin(out[j]) })
-	return out
+	sort.SliceStable(names, func(i, j int) bool { return builtin(names[i]) && !builtin(names[j]) })
+	return names
 }
 
 // newestKernel is the newest /boot kernel at major.minor or later, "" if none.

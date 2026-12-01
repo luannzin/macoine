@@ -54,10 +54,11 @@ ssh-copy-id -i ~/.ssh/macoine_vm -p 2222 USER@127.0.0.1
 scripts/tune-macos-guest.sh USER@127.0.0.1             # USER: macOS's short account name
 ```
 
-It turns on Reduce Transparency and Reduce Motion (the host's GPU draws every blur and animation
-through a Metal-to-Vulkan translation), turns off idle sleep, standby and Power Nap (the VM has no
-ACPI S3: idle sleep only reaches a dark wake), and turns off automatic installs of macOS updates:
-reims-vgpu's guest drivers support the releases upstream has tested, so update once it does.
+It turns off idle sleep, standby and Power Nap (the VM has no ACPI S3: idle sleep only reaches a
+dark wake) and automatic installs of macOS updates: reims-vgpu's guest drivers support the
+releases upstream has tested, so update once it does. macOS's look stays as Apple ships it;
+Reduce Transparency and Reduce Motion (Accessibility → Display) take blur and animation work off
+a weak GPU, at the cost of that look.
 
 `macoine start` sizes the VM for a desktop each time, undoing the macOS entry's settings, which
 need the entry's 1 GiB pages and isolated CPUs; `macoine ctl start` starts it as last set.
@@ -89,7 +90,10 @@ The entry boots the same kernel into a Linux that runs nothing but the VM:
   under memory pressure) or power daemon (auto-cpufreq, power-profiles-daemon, TLP: they would
   undo the performance governor). They are back at the next Linux boot.
 - **GPU**: no desktop, no compositing: sway shows macOS's displays full screen, one per screen
-  (display *i* on screen *i*), and the GPU runs its full-screen 3D power profile.
+  (display *i* on screen *i*, the built-in one first), and the GPU runs its full-screen 3D power
+  profile. The entry counts the screens sway has as it starts, waiting up to 8 s for those
+  `install` saw (an HDMI screen can come up seconds after sway does); a screen plugged in later
+  needs the next boot.
 - **Network**: passt instead of QEMU's built-in SLIRP: 3.2–3.4 Gbit/s host to guest here.
 - The VM's RAM never goes to swap or zram, its CPU time comes first, and the OOM killer takes
   other processes before it.
@@ -126,8 +130,9 @@ match the physical one (Brazilian ABNT2, for example).
 
 Linux's own entry is untouched and stays the default; the menu shows for 5 seconds. `install`
 writes three files (`/etc/grub.d/42_macoine`, `/etc/systemd/system/macoine.target`,
-`/etc/systemd/system/macoine-session.service`) and copies `macoine` to `~/.local/bin`; `remove`
-deletes the three files. The entry sets the VM's RAM, vCPUs, topology and borderless windows as
+`/etc/systemd/system/macoine-session.service`) and copies `macoine` to `~/.local/bin` (run again,
+it refreshes the copy and `~/.config/macoine/sway.conf`, and asks for sudo only where the three
+files would change); `remove` deletes the three files. The entry sets the VM's RAM, vCPUs, topology and borderless windows as
 it starts it; `macoine start` sets a desktop's back.
 
 ## Speed
