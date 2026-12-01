@@ -20,9 +20,10 @@ func TestPlanOfAnEightCoreLaptop(t *testing.T) {
 		cs = append(cs, []int{2 * k, 2*k + 1})
 	}
 	p := makePlan(28083064.0/(1<<20), cs, hostKeepGiB(4<<30))
-	if p.MemGiB != 22 || p.vcpus() != 12 || cpuList(p.CPUs) != "4-15" || cpuList(p.Host) != "0-3" {
+	if p.MemGiB != 22 || p.vcpus() != 12 || cpuList(p.CPUs) != "4-15" || cpuList(p.Host) != "0-3" || p.GiBPages {
 		t.Fatalf("plan = %+v, vcpus %d", p, p.vcpus())
 	}
+	p.GiBPages = true // mode install --pages 1g
 	want := "systemd.unit=macoine.target hugepagesz=1G hugepages=22 " +
 		"isolcpus=domain,managed_irq,4-15 nohz_full=4-15 rcu_nocbs=4-15 irqaffinity=0-3 " +
 		"systemd.mask=timers.target systemd.mask=anacron.service"
@@ -58,8 +59,7 @@ func TestPlanOfASixCoreDesktop(t *testing.T) {
 	if got := p.smp(); got != "-smp cores=4,threads=2" {
 		t.Fatalf("smp = %q", got)
 	}
-	// On transparent huge pages nothing is set aside at boot.
-	p.GiBPages = false
+	// On transparent huge pages, the default, nothing is set aside at boot.
 	if got := p.kernelArgs(); strings.Contains(got, "hugepage") || !strings.HasPrefix(got, "systemd.unit=macoine.target isolcpus=") {
 		t.Fatalf("kernelArgs = %q", got)
 	}
@@ -169,12 +169,15 @@ func TestSessionAndSway(t *testing.T) {
 		"bindsym --locked XF86MonBrightnessUp exec brightnessctl set 5%+\n",
 		"bindsym --locked Ctrl+Alt+Shift+BackSpace exec systemctl start --no-block macoine-linux.service || systemctl reboot\n",
 		"bindsym --locked XF86AudioRaiseVolume exec wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+\n",
+		"bindsym Ctrl+Alt+Shift+w exec /home/luan/.local/bin/macoine mode tool wifi\n",
+		"bindsym Ctrl+Alt+Shift+b exec /home/luan/.local/bin/macoine mode tool bluetooth\n",
+		`for_window [app_id="^(macoine-tool|blueman-manager)$"] floating enable`,
 	} {
 		if !strings.Contains(c, s) {
 			t.Errorf("sway config lacks %q:\n%s", s, c)
 		}
 	}
-	if strings.Contains(c, "for_window") {
+	if strings.Contains(c, "for_window [title") {
 		t.Errorf("sway config places windows itself:\n%s", c)
 	}
 }
@@ -256,11 +259,27 @@ func TestWindowsGoFullScreenOnTheirScreens(t *testing.T) {
 	var got map[string]string
 	for range 40 {
 		if got = fullScreenWindows(t); maps.Equal(got, want) {
-			return
+			break
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	t.Fatalf("full-screen windows by screen = %v, want %v", got, want)
+	if !maps.Equal(got, want) {
+		t.Fatalf("full-screen windows by screen = %v, want %v", got, want)
+	}
+
+	// mode tool: the display in focus leaves full screen while the tool runs,
+	// the other stays, and both are full screen after.
+	if err := exec.Command("swaymsg", `[title="^Reims vGPU — "] focus`).Run(); err != nil {
+		t.Fatal(err)
+	}
+	var during map[string]string
+	_ = overMacOS(func() error { during = fullScreenWindows(t); return nil })
+	if w := map[string]string{"Reims vGPU (port 1) — input capture off": "HEADLESS-2"}; !maps.Equal(during, w) {
+		t.Errorf("full screen while a tool runs = %v, want %v", during, w)
+	}
+	if got := fullScreenWindows(t); !maps.Equal(got, want) {
+		t.Errorf("full screen after the tool = %v, want %v", got, want)
+	}
 }
 
 // fullScreenWindows is each full-screen window's title and its screen.

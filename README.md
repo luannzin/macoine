@@ -70,7 +70,7 @@ Spotlight and Finder's search then find only what was indexed before (`sudo mdut
 macOS turns it back on).
 
 `macoine start` sizes the VM for a desktop each time, undoing the macOS entry's settings, which
-need the entry's 1 GiB pages and isolated CPUs; `macoine ctl start` starts it as last set. Once
+need the entry's free RAM and isolated CPUs; `macoine ctl start` starts it as last set. Once
 the VM runs, `macoine start` keeps its RAM out of swap and zram, puts its CPU time before the
 desktop's, and holds power-profiles-daemon on performance until QEMU exits (the desktop's own
 profile comes back by itself). On GNOME's Wayland session it opens the VM's windows through
@@ -87,9 +87,9 @@ the host's other notes.
 ## The macOS entry
 
 ```sh
-sudo apt install sway passt brightnessctl xwayland
+sudo apt install sway passt brightnessctl xwayland foot blueman
 ./macoine mode install     # one sudo prompt: "macOS (macoine)" joins the boot menu
-                           # (--pages thp: RAM on 2 MiB pages instead of 1 GiB ones, see below)
+                           # (--pages 1g: RAM on 1 GiB pages set aside at boot, see below)
 ./macoine mode boot        # restart into macOS once, through the desktop's Restart (or pick it in the menu)
 ./macoine mode default macos   # the PC starts macOS by itself from now on (linux: back to Linux)
 ./macoine mode status
@@ -98,17 +98,19 @@ sudo apt install sway passt brightnessctl xwayland
 
 The entry boots the same kernel into a Linux that runs nothing but the VM:
 
-- **RAM**: all but 4 GiB of it goes to macOS, on 1 GiB pages set aside at boot (`hugepages=`),
-  so the guest's memory costs one TLB entry a GiB and starts with no huge-page merging. The
-  entry drops Linux's `crashkernel=` (kdump's reserve, 512 MiB here), so Linux keeps about
-  5.3 GiB; QEMU takes about 0.2 GiB beside the guest's RAM, and an iGPU's own carve-out (4 GiB
-  here) holds most of the guest's GPU memory.
-- **RAM on 2 MiB pages instead** (`mode install --pages thp`): nothing set aside at boot; QEMU
-  puts a memfd on 2 MiB transparent huge pages as the VM starts, from the fresh boot's free memory
-  (the entry sets `shmem_enabled=advise` and compacts memory first, for that boot alone). Fewer
-  TLB entries saved, but reims-vgpu then maps the guest's IOSurfaces in place for the GPU: from
-  1 GiB pages it copies every one of them. Where the guest's GPU memory comes out of RAM (an
-  iGPU's small carve-out), Linux keeps 5 GiB instead of 4.
+- **RAM**: all but 4 GiB of it goes to macOS, on 2 MiB transparent huge pages: QEMU puts a memfd
+  on them as the VM starts, from the fresh boot's free memory (the entry sets
+  `shmem_enabled=advise` and compacts memory first, for that boot alone), and reims-vgpu maps the
+  guest's IOSurfaces in place for the GPU. The entry drops Linux's `crashkernel=` (kdump's
+  reserve, 512 MiB here), so Linux keeps about 5.3 GiB; QEMU takes about 0.2 GiB beside the
+  guest's RAM, and an iGPU's own carve-out (4 GiB here) holds most of the guest's GPU memory.
+  Where the guest's GPU memory comes out of RAM (an iGPU's small carve-out), Linux keeps 5 GiB
+  instead of 4.
+- **RAM on 1 GiB pages instead** (`mode install --pages 1g`): set aside at boot (`hugepages=`),
+  one TLB entry a GiB, but from them reims-vgpu copies every IOSurface on the CPU: here the lock
+  screen's 4K video took 5.2 ms of copy a frame (20.8 ms at most, 579 frames), and it played
+  visibly below 30 fps. That made 2 MiB pages the default; how the two compare beside that is
+  not measured.
 - **CPU**: every core but the first two is taken away from Linux's scheduler (`isolcpus`,
   `nohz_full`, `rcu_nocbs`), devices' interrupts stay off them (`irqaffinity`), and each vCPU is
   pinned to one of their threads; Linux, QEMU's GPU and disk threads keep the first two cores.
@@ -132,6 +134,14 @@ The entry boots the same kernel into a Linux that runs nothing but the VM:
   other processes before it.
 - Shutting macOS down powers the PC off. **Ctrl+Alt+Shift+Backspace** restarts it, into Linux,
   once, whatever the menu's default is.
+- **Wi-Fi and Bluetooth** are Linux's: the VM has no radio, and macOS's network (an Ethernet
+  card to it) and sound go through Linux's. **Ctrl+Alt+Shift+W** turns Wi-Fi on and opens
+  `nmtui` to pick a network; **Ctrl+Alt+Shift+B** turns Bluetooth on and opens Blueman to pair
+  a keyboard, mouse or headphones (`bluetoothctl` without Blueman). The window floats over macOS,
+  which keeps running at its size; closing it puts macOS back full screen. No password: the
+  seat's user may. Devices paired and trusted reconnect at the next boot, in Linux or the entry.
+  macOS's own Wi-Fi and Bluetooth stay off: AirDrop, Handoff and other Continuity features don't
+  work in the VM.
 - A start that fails is tried again 3 s later, then by QEMU's own command outside reims-ctl's
   start; `~/.local/share/macoine/entry-attempts.log` says how each went. If none starts, a bar
   offers the restart into Linux and `~/.local/share/macoine/entry-failures/` keeps a report (the
@@ -169,7 +179,8 @@ Debian 13, Linux 7.3), where only a baseline was timed:
   four boots, none under `strace` (the one traced start, at about 12 s, ran). The same command
   run directly started at 14 s (traced) and 21 s, and reims-ctl's own at 40 s. The cause is not
   known, nor whether it is the time or the way of starting: the entry's later tries are what
-  start macOS there. It was not seen on the laptop, whose entry uses 1 GiB pages.
+  start macOS there. It was not seen on the laptop while its entry used 1 GiB pages; whether
+  2 MiB pages, its default since, bring it there is not known yet (`entry-attempts.log` will say).
 
 ## Keys
 

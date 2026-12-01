@@ -47,7 +47,7 @@ The macOS entry runs `~/.local/bin/macoine`, a copy `mode install` makes: after 
 3. After Setup Assistant: `ctl eject`, the SSH key, `scripts/tune-macos-guest.sh`. Ask the user
    whether they want Reduce Transparency: it makes Tahoe plainer.
 4. Baseline, then one change at a time: virtio disk, `host-tune.sh thp on`, `macoine start`'s
-   protection, then the entry (`mode install`, `--pages thp` against `1g`).
+   protection, then the entry (`mode install`, its 2 MiB pages against `--pages 1g`).
 5. Only then offer `mode default macos`, and say what it means: the PC logs into Linux with no
    password to run the VM.
 
@@ -78,8 +78,10 @@ guess at the margin, not a measured one.
   log says nothing.
 - **1 GiB pages make reims-vgpu copy every IOSurface**: its device maps guest RAM in place only
   from pages of the host's size (`vendor/qemu/hw/display/reims-graphics-pci.c`,
-  `reims_graphics_add_memory_range`). That is what `--pages thp` is for; which is faster is not
-  measured.
+  `reims_graphics_add_memory_range`). On the laptop the lock screen's 4K video then took 5.2 ms
+  of CPU copy a frame (the VM's `qemu.log`, "the CPU copied N, X ms each" as a video session
+  ends) and played visibly slow, so `mode install` defaults to 2 MiB pages since 2026-12-01 and
+  `--pages 1g` is the opt-in. The two are not otherwise compared.
 - `macoine ctl stop` with macOS at its login window answered "powered off", not "shut down", the
   two times it was tried.
 - The runtime's sources are in `.build/src/reims-vgpu` after a build: read them rather than guess.

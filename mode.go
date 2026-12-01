@@ -23,7 +23,7 @@ import (
 // session runs sway with nothing in it but the VM, full screen on every screen.
 // Its command line sets the VM's CPUs apart from Linux's scheduler and, with
 // --pages 1g, the VM's RAM aside as 1 GiB pages. Linux's own entry stays the
-// default.
+// default, until mode default macos.
 const (
 	entryID     = "macoine-macos"
 	grubFile    = "/etc/grub.d/42_macoine"
@@ -100,6 +100,8 @@ func mode(args []string) error {
 		return modeStatus()
 	case "run": // the entry's session runs this
 		return modeRun(args)
+	case "tool": // the entry's Wi-Fi and Bluetooth keys run this
+		return modeTool(args)
 	case "system-install", "system-remove", "system-boot", "system-default": // as root, through sudo
 		if os.Geteuid() != 0 {
 			return fmt.Errorf("mode %s runs as root (macoine mode %s runs it through sudo)", sub, strings.TrimPrefix(sub, "system-"))
@@ -122,9 +124,11 @@ type plan struct {
 	MemGiB int // guest RAM
 	// GiBPages: the guest's RAM is 1 GiB pages Linux sets aside at boot (one
 	// TLB entry a GiB, but reims-vgpu then copies every IOSurface for the GPU:
-	// it maps them in place only from RAM in pages of the host's size).
-	// Without, a memfd QEMU puts on 2 MiB transparent huge pages as it starts,
-	// where a fresh boot's free memory has them to give.
+	// it maps them in place only from RAM in pages of the host's size; the
+	// lock screen's 4K video took 5.2 ms of CPU copy a frame, 20.8 ms at most,
+	// on the laptop). Without, the default, a memfd QEMU puts on 2 MiB
+	// transparent huge pages as it starts, where a fresh boot's free memory has
+	// them to give.
 	GiBPages bool
 	Host     []int // CPUs Linux keeps: the first two cores
 	CPUs     []int // host CPUs only the vCPUs run on: all the other cores
@@ -132,7 +136,7 @@ type plan struct {
 }
 
 func makePlan(memGiB float64, cores [][]int, keepGiB int) plan {
-	p := plan{MemGiB: max(int(memGiB)-keepGiB, 4), GiBPages: true}
+	p := plan{MemGiB: max(int(memGiB)-keepGiB, 4)}
 	if len(cores) >= 4 {
 		p.Host = slices.Concat(cores[:2]...)
 		p.Threads = len(cores[2])
@@ -191,12 +195,12 @@ func (p plan) kernelArgs() string {
 }
 
 func modeInstall(args []string) error {
-	gib := true
+	gib := false
 	if len(args) >= 2 && args[0] == "--pages" {
 		switch args[1] {
 		case "1g":
+			gib = true
 		case "thp":
-			gib = false
 		default:
 			return fmt.Errorf("--pages: 1g or thp, not %q", args[1])
 		}
@@ -217,9 +221,9 @@ func modeInstall(args []string) error {
 	// sway is the session; passt the network (reims-ctl falls back to SLIRP
 	// without it); brightnessctl the screen's brightness keys; XWayland the
 	// VM's windows where sway has no fifo-v1 (Debian 13's 1.10), on which SDL
-	// 3.4 opens them through X11.
+	// 3.4 opens them through X11; foot the terminal of mode tool's Wi-Fi.
 	var missing []string
-	for tool, pkg := range map[string]string{"sway": "sway", "passt": "passt", "brightnessctl": "brightnessctl", "Xwayland": "xwayland"} {
+	for tool, pkg := range map[string]string{"sway": "sway", "passt": "passt", "brightnessctl": "brightnessctl", "Xwayland": "xwayland", "foot": "foot"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			missing = append(missing, pkg)
 		}
@@ -826,6 +830,39 @@ func placeWindows(screens []string) error {
 	return nil
 }
 
+// modeTool opens Linux's Wi-Fi or Bluetooth settings over macOS, for the
+// entry's Ctrl+Alt+Shift+W and +B: the VM has no radio of its own, and macOS's
+// network and sound go through Linux's. It turns the radio on first, with no
+// password: NetworkManager lets the seat's user, and /dev/rfkill is theirs.
+func modeTool(args []string) error {
+	var c *exec.Cmd
+	switch strings.Join(args, " ") {
+	case "wifi":
+		_ = exec.Command("nmcli", "radio", "wifi", "on").Run()
+		c = exec.Command("foot", "--app-id=macoine-tool", "nmtui", "connect")
+	case "bluetooth":
+		_ = exec.Command("rfkill", "unblock", "bluetooth").Run()
+		c = exec.Command("blueman-manager")
+		if _, err := exec.LookPath("blueman-manager"); err != nil {
+			c = exec.Command("foot", "--app-id=macoine-tool", "bluetoothctl")
+		}
+	default:
+		return errors.New("mode tool wifi|bluetooth")
+	}
+	return overMacOS(c.Run)
+}
+
+// overMacOS runs run with the macOS display in focus out of full screen but at
+// its size (tiled, alone on its screen: macOS sees no change), so a tool's
+// window floats over it while macOS runs on; every macOS display is full
+// screen again after. Where the focus is not on a macOS display (a tool's key
+// pressed again), nothing leaves full screen.
+func overMacOS(run func() error) error {
+	_ = exec.Command("swaymsg", `[con_id=__focused__ title="^Reims vGPU"] fullscreen disable, floating disable`).Run()
+	defer func() { _ = exec.Command("swaymsg", `[title="^Reims vGPU"] fullscreen enable`).Run() }()
+	return run()
+}
+
 // startVM sets the VM up for the entry and starts it: its RAM is the 1 GiB
 // pages Linux set aside at boot, its vCPUs pinned to the isolated CPUs, sibling
 // threads as the guest's topology has them, and displays borderless windows
@@ -1142,7 +1179,12 @@ bindsym --locked XF86AudioMute exec wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
 bindsym --locked XF86AudioMicMute exec wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle
 bindsym --locked XF86MonBrightnessUp exec brightnessctl set 5%+
 bindsym --locked XF86MonBrightnessDown exec brightnessctl set 5%-
+# Linux's Wi-Fi and Bluetooth, which carry macOS's network and sound: a window
+# over macOS, which keeps running.
+for_window [app_id="^(macoine-tool|blueman-manager)$"] floating enable, resize set 1000 700, move position center
 `)
+	fmt.Fprintf(&b, "bindsym Ctrl+Alt+Shift+w exec %s mode tool wifi\n", bin)
+	fmt.Fprintf(&b, "bindsym Ctrl+Alt+Shift+b exec %s mode tool bluetooth\n", bin)
 	fmt.Fprintf(&b, "exec %s mode run %s\n", bin, vm)
 	return b.String()
 }
