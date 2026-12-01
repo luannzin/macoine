@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const usage = `macoine: macOS as a boot entry beside Linux
@@ -21,6 +22,7 @@ const usage = `macoine: macOS as a boot entry beside Linux
   macoine doctor          check this host
   macoine mode install    add the "macOS" boot entry, tuned for this host
   macoine mode boot       restart into macOS once
+  macoine mode default macos|linux   what the boot menu starts by default
   macoine mode status     what is installed and what it sets
   macoine mode remove     take the boot entry out again
 
@@ -109,7 +111,10 @@ func ctlQuiet(args ...string) error {
 // start runs a VM on this desktop with what a desktop leaves it: 60% of the
 // RAM (QEMU takes all of it as the VM starts) and all but four CPUs, shared,
 // and none of the macOS entry's settings, which its 1 GiB pages and isolated
-// CPUs back.
+// CPUs back: one display again, in a window with its title bar, where the
+// entry left one borderless on every screen. Once it runs, its RAM stays out of swap and zram and its CPU time
+// comes before the desktop's (protect), and the power profile stays on
+// performance while it lives (holdPerformance).
 func start(args []string) error {
 	vm, err := pickVM(args)
 	if err != nil {
@@ -117,8 +122,63 @@ func start(args []string) error {
 	}
 	mem := max(int(memInfoGiB("MemTotal:")*0.6), 4)
 	if err := ctlQuiet("set", vm, "--memory", fmt.Sprintf("%dG", mem), "--cpus", strconv.Itoa(max(runtime.NumCPU()-4, 2)),
-		"--extra-args", "", "--env", "REIMS_VGPU_WINDOW="); err != nil {
+		"--displays", "1", "--borderless", "false",
+		"--extra-args", "", "--env", "REIMS_VGPU_WINDOW=", "--env", "SDL_VIDEODRIVER="+desktopSDLDriver()); err != nil {
 		return err
 	}
-	return ctl("start", vm)
+	if err := ctl("start", vm); err != nil {
+		return err
+	}
+	pid, err := vmPID(vm)
+	if err != nil {
+		return err
+	}
+	if err := protect(pid); err != nil {
+		fmt.Fprintln(os.Stderr, "macoine: VM RAM and CPU priority not set:", err)
+	}
+	if err := holdPerformance(pid); err != nil {
+		fmt.Fprintln(os.Stderr, "macoine: power profile left as it was:", err)
+	}
+	return nil
+}
+
+// desktopSDLDriver is the SDL video driver the VM's windows need on this
+// desktop: x11 (through XWayland) on GNOME's Wayland session, where SDL's
+// Wayland driver decorates its windows through libdecor's GTK plugin, whose
+// GLib main context QEMU's main loop shares, and QEMU aborts as the window
+// opens (the abort is in reims_graphics_event_bh, on bql_locked()). Elsewhere
+// none: SDL picks.
+func desktopSDLDriver() string {
+	if os.Getenv("XDG_SESSION_TYPE") == "wayland" && strings.Contains(os.Getenv("XDG_CURRENT_DESKTOP"), "GNOME") {
+		return "x11"
+	}
+	return ""
+}
+
+// vmPID is the running VM's QEMU process, from the pid file reims-ctl writes.
+func vmPID(vm string) (int, error) {
+	b, err := os.ReadFile(filepath.Join(dataRoot(), "data", "reims-ctl", "vms", vm, "qemu.pid"))
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(strings.TrimSpace(string(b)))
+}
+
+// holdPerformance puts power-profiles-daemon on its performance profile until
+// QEMU exits: a hold, which the daemon drops by itself as its holder ends, so
+// the desktop's own profile comes back with no step of ours. On amd-pstate-epp
+// it moves the energy preference from balance_performance to performance.
+// No daemon, no hold.
+func holdPerformance(pid int) error {
+	ppc, err := exec.LookPath("powerprofilesctl")
+	if err != nil {
+		return nil
+	}
+	c := exec.Command(ppc, "launch", "--profile", "performance", "--reason", "macOS VM (macoine)", "--",
+		"tail", "--pid="+strconv.Itoa(pid), "-f", "/dev/null")
+	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // outlives this terminal
+	if err := c.Start(); err != nil {
+		return err
+	}
+	return c.Process.Release()
 }
