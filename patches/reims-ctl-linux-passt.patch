@@ -1,0 +1,114 @@
+--- a/crates/reims-ctl/src/host.rs
++++ b/crates/reims-ctl/src/host.rs
+@@ -90,6 +90,12 @@ pub fn free_gib_pages() -> u64 {
+         .unwrap_or(0)
+ }
+ 
++/// Whether `passt` is on the PATH, where QEMU's `-netdev passt` runs it from.
++pub fn has_passt() -> bool {
++    std::env::var_os("PATH")
++        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("passt").is_file()))
++}
++
+ /// Where this CPU's standard XSAVE layout puts the AVX-512 state components 5, 6 and 7 (the
+ /// opmask, ZMM_Hi256 and Hi16_ZMM), as CPUID leaf 0xD's sub-leaves report them, where the host's OS
+ /// keeps them (XCR0 bits 5-7, which KVM offers its guests only where they are set); None where it
+--- a/crates/reims-ctl/src/qemu.rs
++++ b/crates/reims-ctl/src/qemu.rs
+@@ -142,6 +142,8 @@ pub struct Ctx {
+     pub nested_vmx: bool,
+     /// The free 1 GiB huge pages the host holds ([`crate::host::free_gib_pages`]).
+     pub gib_pages: u64,
++    /// Whether passt is on the PATH ([`crate::host::has_passt`]).
++    pub passt: bool,
+     /// Whether the guest's CPU lists the AVX-512 state components in CPUID leaf 0xD, QEMU's
+     /// `x-avx512-xstate` ([`avx512_xstate`]).
+     pub avx512_xstate: bool,
+@@ -437,7 +439,7 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
+     }
+     host_disks(vm, ctx, &mut push)?;
+     if c.network.enabled {
+-        push(&["-netdev", &netdev(vm)]);
++        push(&["-netdev", &netdev(vm, ctx)]);
+         push(&[
+             "-device",
+             &format!(
+@@ -579,7 +581,7 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
+         "vmapple-virtio-blk-pci,variant=root,drive=root",
+     ]);
+     if c.network.enabled {
+-        push(&["-netdev", &netdev(vm)]);
++        push(&["-netdev", &netdev(vm, ctx)]);
+         push(&[
+             "-device",
+             &format!(
+@@ -629,9 +631,20 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
+     Ok(())
+ }
+ 
+-fn netdev(vm: &Vm) -> String {
++fn netdev(vm: &Vm, ctx: &Ctx) -> String {
++    let ssh = vm.config.network.ssh_port;
++    // passt (passt.top) where the host has it, in place of SLIRP: the guest's connections go
++    // through the host's own sockets, not QEMU's user-space TCP stack on its main loop. Over
++    // passt's socket: passt 2026-01-20 (Ubuntu 26.04's) dies as vhost-user's QEMU connects.
++    if ctx.passt && ctx.host.os == Os::Linux {
++        let mut n = "passt,id=net0,ipv6=off".to_string();
++        if let Some(p) = ssh {
++            n.push_str(&format!(",tcp-ports=127.0.0.1/{p}:22"));
++        }
++        return n;
++    }
+     let mut n = "user,id=net0,ipv6=off".to_string();
+-    if let Some(p) = vm.config.network.ssh_port {
++    if let Some(p) = ssh {
+         n.push_str(&format!(",hostfwd=tcp:127.0.0.1:{p}-:22"));
+     }
+     n
+@@ -869,6 +882,7 @@ pub(crate) mod tests {
+             },
+             nested_vmx: false,
+             gib_pages: 0,
++            passt: false,
+             avx512_xstate: false,
+             smbios_memory_type: true,
+             screen: true,
+@@ -1759,6 +1773,20 @@ pub(crate) mod tests {
+         assert!(has(&a, &["-device", "ide-hd,bus=sata.4,drive=installer"]));
+     }
+ 
++    /// With passt on the host the network is passt's, its SSH port forwarded on the host's
++    /// loopback as SLIRP's was.
++    #[test]
++    fn the_network_is_passts_where_the_host_has_it() {
++        let mut vm = q35_vm();
++        vm.config.network.ssh_port = Some(2222);
++        let mut c = ctx(linux());
++        let slirp = invocation(&vm, &c).unwrap().args;
++        assert!(has(&slirp, &["-netdev", "user,id=net0,ipv6=off,hostfwd=tcp:127.0.0.1:2222-:22"]));
++        c.passt = true;
++        let a = invocation(&vm, &c).unwrap().args;
++        assert!(has(&a, &["-netdev", "passt,id=net0,ipv6=off,tcp-ports=127.0.0.1/2222:22"]));
++    }
++
+     /// Guest RAM goes on the host's 1 GiB huge pages where enough are free for all of it, and
+     /// stays on shmem otherwise.
+     #[test]
+--- a/crates/reims-ctl/src/runtime.rs
++++ b/crates/reims-ctl/src/runtime.rs
+@@ -598,6 +598,7 @@ pub fn context(vm: &Vm, host: Host) -> Result<Ctx> {
+         sound: crate::os::sound_devices(),
+         nested_vmx: crate::host::kvm_nested_vmx(),
+         gib_pages: crate::host::free_gib_pages(),
++        passt: crate::host::has_passt(),
+         avx512_xstate,
+         smbios_memory_type,
+         screen,
+@@ -684,6 +685,7 @@ pub fn invocation_for_print(vm: &Vm, host: Host) -> Result<Invocation> {
+             sound: crate::os::sound_devices(),
+             nested_vmx: crate::host::kvm_nested_vmx(),
+             gib_pages: crate::host::free_gib_pages(),
++            passt: crate::host::has_passt(),
+             avx512_xstate,
+             smbios_memory_type,
+             screen: crate::host::has_screen(&vm.config.extra_env),

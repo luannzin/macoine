@@ -1,0 +1,285 @@
+diff --git a/crates/reims-ctl/src/cli.rs b/crates/reims-ctl/src/cli.rs
+index 905ddae..82a600e 100644
+--- a/crates/reims-ctl/src/cli.rs
++++ b/crates/reims-ctl/src/cli.rs
+@@ -1773,13 +1773,20 @@ fn usb_line(
+ }
+ 
+ fn doctor(host: Host) -> Result<i32> {
+-    doctor_on(host, &runtime::host_kernel, &mut |l| println!("{l}"))
++    doctor_on(
++        host,
++        &runtime::host_kernel,
++        &runtime::host_shmem_thp_off,
++        &mut |l| println!("{l}"),
++    )
+ }
+ 
+-/// [`doctor`], with the running kernel's version read by `kernel` and each line given to `out`.
++/// [`doctor`], with the running kernel's version read by `kernel`, whether shmem's transparent
++/// huge pages are off by `shmem_thp_off`, and each line given to `out`.
+ fn doctor_on(
+     host: Host,
+     kernel: &dyn Fn() -> Option<(u32, u32)>,
++    shmem_thp_off: &dyn Fn() -> bool,
+     out: &mut dyn FnMut(String),
+ ) -> Result<i32> {
+     let mut bad = 0;
+@@ -1907,11 +1914,24 @@ fn doctor_on(
+     if host.os == crate::host::Os::Linux
+         && let Some(v) = kernel()
+     {
+-        let problem = runtime::kernel_problem(v);
++        let problem = runtime::kernel_problem(v, shmem_thp_off());
+         line(
+             problem.is_none(),
+             "kernel",
+-            problem.unwrap_or_else(|| format!("Linux {}.{}", v.0, v.1)),
++            problem.unwrap_or_else(|| {
++                if v < runtime::MIN_LINUX {
++                    format!(
++                        "Linux {}.{}, small-page mode: guest RAM on 4 KiB pages (Linux {}.{} or \
++                         later puts it on huge pages, which is faster)",
++                        v.0,
++                        v.1,
++                        runtime::MIN_LINUX.0,
++                        runtime::MIN_LINUX.1
++                    )
++                } else {
++                    format!("Linux {}.{}", v.0, v.1)
++                }
++            }),
+         );
+     }
+     match host.os {
+@@ -2194,21 +2214,26 @@ mod tests {
+             os: crate::host::Os::Linux,
+             arch: crate::host::Arch::Aarch64,
+         };
+-        let kernel_line = |v: (u32, u32)| {
++        let kernel_line = |v: (u32, u32), off: bool| {
+             let mut lines = Vec::new();
+-            doctor_on(host, &move || Some(v), &mut |l| lines.push(l)).unwrap();
++            doctor_on(host, &move || Some(v), &move || off, &mut |l| lines.push(l)).unwrap();
+             lines.into_iter().find(|l| l.contains(" kernel: "))
+         };
+-        let old = kernel_line((7, 1)).unwrap_or_default();
++        let old = kernel_line((7, 1), false).unwrap_or_default();
+         assert!(
+             old.starts_with("FAIL kernel: this host runs Linux 7.1,"),
+             "{old}"
+         );
+         assert!(old.contains("Linux 7.2 or later"), "{old}");
+         assert_eq!(
+-            kernel_line((7, 3)).as_deref(),
++            kernel_line((7, 3), false).as_deref(),
+             Some("ok   kernel: Linux 7.3")
+         );
++        let small = kernel_line((7, 0), true).unwrap_or_default();
++        assert!(
++            small.starts_with("ok   kernel: Linux 7.0, small-page mode"),
++            "{small}"
++        );
+     }
+ 
+     /// `create --help`'s examples head the x86-64 guest's by the host's own system where it
+diff --git a/crates/reims-ctl/src/runtime.rs b/crates/reims-ctl/src/runtime.rs
+index d491953..3414de8 100644
+--- a/crates/reims-ctl/src/runtime.rs
++++ b/crates/reims-ctl/src/runtime.rs
+@@ -71,11 +71,17 @@ pub fn running(vm: &Vm) -> bool {
+ 
+ /// What is wrong with the host or the VM's files for a start, if anything.
+ pub fn preflight(vm: &Vm, host: Host) -> Result<()> {
+-    preflight_on(vm, host, &host_kernel)
++    preflight_on(vm, host, &host_kernel, &host_shmem_thp_off)
+ }
+ 
+-/// [`preflight`], with the running kernel's version read by `kernel`.
+-fn preflight_on(vm: &Vm, host: Host, kernel: &dyn Fn() -> Option<(u32, u32)>) -> Result<()> {
++/// [`preflight`], with the running kernel's version read by `kernel` and whether shmem's
++/// transparent huge pages are off by `shmem_thp_off`.
++fn preflight_on(
++    vm: &Vm,
++    host: Host,
++    kernel: &dyn Fn() -> Option<(u32, u32)>,
++    shmem_thp_off: &dyn Fn() -> bool,
++) -> Result<()> {
+     let c = &vm.config;
+     c.check()?;
+     if !crate::host::Profile::supported_on(host).contains(&c.profile) {
+@@ -140,7 +146,7 @@ fn preflight_on(vm: &Vm, host: Host, kernel: &dyn Fn() -> Option<(u32, u32)>) ->
+     }
+     if host.os == Os::Linux
+         && c.graphics() == Graphics::ReimsVgpu
+-        && let Some(problem) = kernel().and_then(kernel_problem)
++        && let Some(problem) = kernel().and_then(|v| kernel_problem(v, shmem_thp_off()))
+     {
+         bail!("{problem}");
+     }
+@@ -168,19 +174,80 @@ fn kernel_version(release: &str) -> Option<(u32, u32)> {
+     Some((v.next()?.parse().ok()?, v.next()?.parse().ok()?))
+ }
+ 
+-/// Why a kernel of version `v` runs no VM on reims-vgpu's GPU, if it does not ([`MIN_LINUX`]).
+-pub fn kernel_problem(v: (u32, u32)) -> Option<String> {
+-    (v < MIN_LINUX).then(|| {
+-        let min = format!("{}.{}", MIN_LINUX.0, MIN_LINUX.1);
++/// The oldest Linux that runs a VM on reims-vgpu's GPU in small-page mode: KVM's own floor
++/// ([`MIN_LINUX`]). Below [`MIN_LINUX`] QEMU leaves guest RAM on 4 KiB pages (no
++/// `MADV_COLLAPSE`), and where shmem cannot put it on large folios by itself
++/// ([`host_shmem_thp_off`]) every folio offset in a udmabuf is 0, so its table is well formed
++/// (issue 185) and the device takes it.
++pub const SMALL_PAGE_MIN_LINUX: (u32, u32) = (6, 13);
++
++/// Why a kernel of version `v` runs no VM on reims-vgpu's GPU, if it does not ([`MIN_LINUX`]),
++/// `shmem_thp_off` saying whether shmem's transparent huge pages are off ([`host_shmem_thp_off`]),
++/// which lets [`SMALL_PAGE_MIN_LINUX`] to 7.1 run one in small-page mode.
++pub fn kernel_problem(v: (u32, u32), shmem_thp_off: bool) -> Option<String> {
++    if v >= MIN_LINUX || (v >= SMALL_PAGE_MIN_LINUX && shmem_thp_off) {
++        return None;
++    }
++    let min = format!("{}.{}", MIN_LINUX.0, MIN_LINUX.1);
++    let small = format!("{}.{}", SMALL_PAGE_MIN_LINUX.0, SMALL_PAGE_MIN_LINUX.1);
++    let why = format!(
++        "before {min} a udmabuf over large pages is malformed, and an AMD GPU is bound to the \
++         wrong pages of the guest's memory"
++    );
++    Some(if v < SMALL_PAGE_MIN_LINUX {
++        format!(
++            "this host runs Linux {}.{}, and a VM on reims-vgpu's GPU needs Linux {min} or later \
++             ({small} at the least, in small-page mode): {why}. Install a newer kernel, then start \
++             the VM again",
++            v.0, v.1
++        )
++    } else {
+         format!(
+-            "this host runs Linux {}.{}, and a VM on reims-vgpu's GPU needs Linux {min} or later: \
+-             before {min} a udmabuf over large pages is malformed, and an AMD GPU is bound to the \
+-             wrong pages of the guest's memory. Install a newer kernel, then start the VM again",
++            "this host runs Linux {}.{}, and a VM on reims-vgpu's GPU needs Linux {min} or later, \
++             or small-page mode, which needs shmem's transparent huge pages off: {why}. Set never \
++             in /sys/kernel/mm/transparent_hugepage/shmem_enabled and in each \
++             hugepages-*/shmem_enabled that is not inherit, or install a newer kernel, then start \
++             the VM again",
+             v.0, v.1
+         )
+     })
+ }
+ 
++/// Whether the kernel's shmem can only hold base pages: every `shmem_enabled` under
++/// `/sys/kernel/mm/transparent_hugepage` is `never` or `deny` (a `hugepages-<size>kB` one may
++/// also be `inherit`), or the kernel has no transparent huge pages. QEMU's
++/// `qemu_linux_shmem_thp_off` reads the same.
++pub fn host_shmem_thp_off() -> bool {
++    let thp = std::path::Path::new("/sys/kernel/mm/transparent_hugepage");
++    if !thp.is_dir() {
++        return true;
++    }
++    let read = |p: std::path::PathBuf| std::fs::read_to_string(p).ok();
++    let sizes: Vec<String> = std::fs::read_dir(thp)
++        .into_iter()
++        .flatten()
++        .flatten()
++        .filter(|e| e.file_name().to_string_lossy().starts_with("hugepages-"))
++        .filter_map(|e| read(e.path().join("shmem_enabled")))
++        .collect();
++    shmem_settings_off(read(thp.join("shmem_enabled")).as_deref(), &sizes)
++}
++
++/// [`host_shmem_thp_off`] over the settings' texts ("always [never] ..."): the global one and
++/// each size's.
++fn shmem_settings_off(global: Option<&str>, sizes: &[String]) -> bool {
++    let word = |s: &str| {
++        let a = s.find('[')?;
++        let b = s[a..].find(']')?;
++        Some(s[a + 1..a + b].to_owned())
++    };
++    let off = |w: &str| w == "never" || w == "deny";
++    global.and_then(word).is_some_and(|w| off(&w))
++        && sizes
++            .iter()
++            .all(|s| word(s).is_some_and(|w| off(&w) || w == "inherit"))
++}
++
+ /// The host's `vm.max_map_count` (Linux).
+ pub fn host_max_map_count() -> Option<u64> {
+     std::fs::read_to_string("/proc/sys/vm/max_map_count")
+@@ -1349,16 +1416,47 @@ mod tests {
+         assert_eq!(kernel_version("7.3.3-1-cachyos"), Some((7, 3)));
+         assert_eq!(kernel_version("7.2"), Some((7, 2)));
+         assert_eq!(kernel_version("garbage"), None);
+-        let m = kernel_problem((7, 1)).unwrap();
++        let m = kernel_problem((7, 1), false).unwrap();
+         assert!(
+             m.contains("Linux 7.1,") && m.contains("Linux 7.2 or later") && m.contains("udmabuf"),
+             "{m}"
+         );
+-        assert!(kernel_problem((6, 12)).is_some());
+-        assert!(kernel_problem((6, 18)).is_some());
+-        assert!(kernel_problem((7, 2)).is_none());
+-        assert!(kernel_problem((7, 3)).is_none());
+-        assert!(kernel_problem((8, 0)).is_none());
++        assert!(kernel_problem((6, 12), false).is_some());
++        assert!(kernel_problem((6, 18), false).is_some());
++        assert!(kernel_problem((7, 2), false).is_none());
++        assert!(kernel_problem((7, 3), false).is_none());
++        assert!(kernel_problem((8, 0), false).is_none());
++    }
++
++    /// Small-page mode: with shmem's huge pages off, 6.13 to 7.1 start (Ubuntu 26.04's 7.0
++    /// among them) and are small-page mode; 6.12 stays refused, naming 6.13; 7.2 and later
++    /// start on huge pages whatever shmem's setting.
++    #[test]
++    fn small_page_mode_takes_6_13_to_7_1_with_shmem_huge_pages_off() {
++        assert!(kernel_problem((7, 0), true).is_none());
++        assert!(kernel_problem((6, 13), true).is_none());
++        assert!(kernel_problem((7, 1), true).is_none());
++        let m = kernel_problem((6, 12), true).unwrap();
++        assert!(m.contains("6.13 at the least"), "{m}");
++        let m = kernel_problem((7, 0), false).unwrap();
++        assert!(m.contains("small-page mode") && m.contains("shmem_enabled"), "{m}");
++        assert!(kernel_problem((7, 2), false).is_none());
++    }
++
++    /// shmem's huge pages are off at never and deny, a size's also at inherit (of an off global
++    /// setting); always, within_size, advise and force anywhere, or no setting read, are not.
++    #[test]
++    fn shmem_huge_pages_are_off_at_never_and_deny_alone() {
++        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
++        let never = "always within_size advise [never] deny force\n";
++        let inherit = "always [inherit] within_size advise never\n";
++        let advise = "always inherit within_size [advise] never\n";
++        assert!(shmem_settings_off(Some(never), &s(&[inherit, never])));
++        assert!(shmem_settings_off(Some("[deny]"), &[]));
++        assert!(!shmem_settings_off(Some(never), &s(&[advise])));
++        assert!(!shmem_settings_off(Some("[advise] never"), &s(&[never])));
++        assert!(!shmem_settings_off(Some("[within_size]"), &[]));
++        assert!(!shmem_settings_off(None, &[]));
+     }
+ 
+     /// A start's check refuses a VM on reims-vgpu's GPU on Linux 7.1, naming the 7.2 it needs,
+@@ -1377,9 +1475,11 @@ mod tests {
+             os: Os::Linux,
+             arch: crate::host::Arch::X86_64,
+         };
+-        let on =
+-            |v: (u32, u32)| preflight_on(&vm, linux, &move || Some(v)).map_err(|e| e.to_string());
+-        let (old, floor) = (on((7, 1)), on((7, 2)));
++        let on = |v: (u32, u32), off: bool| {
++            preflight_on(&vm, linux, &move || Some(v), &move || off).map_err(|e| e.to_string())
++        };
++        let (old, floor) = (on((7, 1), false), on((7, 2), false));
++        let (small, too_old) = (on((7, 1), true), on((6, 12), true));
+         let _ = std::fs::remove_dir_all(&d);
+         let e = old.unwrap_err();
+         assert!(
+@@ -1387,6 +1487,8 @@ mod tests {
+             "{e}"
+         );
+         assert_eq!(floor, Ok(()));
++        assert_eq!(small, Ok(()));
++        assert!(too_old.unwrap_err().contains("Linux 6.12,"));
+     }
+ 
+     /// A stop waits for QEMU to end after `quit` about twice the longest it was measured to take
