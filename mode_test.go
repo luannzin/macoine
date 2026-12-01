@@ -107,9 +107,9 @@ func TestSessionAndSway(t *testing.T) {
 			}
 		}
 	}
-	c := swayConf("/home/luan/.local/bin/macoine", "tahoe", []string{"eDP-1", "HDMI-A-1"})
+	c := swayConf("/home/luan/.local/bin/macoine", "tahoe")
 	for _, s := range []string{
-		"exec /home/luan/.local/bin/macoine mode run tahoe eDP-1 HDMI-A-1\n",
+		"exec /home/luan/.local/bin/macoine mode run tahoe\n",
 		"bindsym --locked XF86MonBrightnessUp exec brightnessctl set 5%+\n",
 		"bindsym --locked XF86AudioRaiseVolume exec wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+\n",
 	} {
@@ -119,6 +119,24 @@ func TestSessionAndSway(t *testing.T) {
 	}
 	if strings.Contains(c, "for_window") {
 		t.Errorf("sway config places windows itself:\n%s", c)
+	}
+}
+
+// The screens the entry waits for are every one it has seen, so a screen
+// plugged in once is waited for at the boots after.
+func TestRememberScreens(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, ".config", "macoine"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := rememberScreens(); len(got) != 0 {
+		t.Fatalf("nothing seen yet, got %v", got)
+	}
+	rememberScreens("eDP-1")
+	rememberScreens("eDP-1", "HDMI-A-1")
+	if got := rememberScreens(); !slices.Equal(got, []string{"eDP-1", "HDMI-A-1"}) {
+		t.Fatalf("seen = %v", got)
 	}
 }
 

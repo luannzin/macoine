@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -171,9 +172,10 @@ func modeInstall(args []string) error {
 	if err := os.MkdirAll(filepath.Dir(conf), 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(conf, []byte(swayConf(bin, vm, screens())), 0o644); err != nil {
+	if err := os.WriteFile(conf, []byte(swayConf(bin, vm)), 0o644); err != nil {
 		return err
 	}
+	rememberScreens(screens()...)
 	if err := ctlQuiet("show", vm); err != nil { // the entry sets the VM up as it starts it
 		return err
 	}
@@ -346,11 +348,10 @@ func gttUsedGiB() float64 {
 
 // modeRun is the entry's session: start the VM on a display per screen, pin
 // its vCPUs to the isolated CPUs, keep its RAM out of swap, and power off when
-// macOS shuts down. A failure is shown with a way back to Linux. The screens
-// in args are those install saw, which the entry waits for.
+// macOS shuts down. A failure is shown with a way back to Linux.
 func modeRun(args []string) error {
-	if len(args) < 1 {
-		return errors.New("mode run VM [SCREEN...]")
+	if len(args) != 1 {
+		return errors.New("mode run VM")
 	}
 	// reims-ctl gives QEMU a systemd user scope of its own, where protect sets
 	// its RAM and CPU priority, only when its caller runs under the user's
@@ -366,25 +367,66 @@ func modeRun(args []string) error {
 	}
 	// QEMU's display count is fixed as it starts, and a screen can come up
 	// seconds after sway does: an HDMI one here 2 s later, past a count of
-	// Linux's connected screens that missed it. A screen install saw that is
-	// unplugged now costs the whole wait.
-	outs := settleScreens(slices.Concat(args[1:], screens()), 5*time.Second)
+	// Linux's connected screens that missed it. So the entry waits for every
+	// screen it has seen; one unplugged since costs the whole wait.
+	outs := settleScreens(slices.Concat(rememberScreens(), screens()), 5*time.Second)
 	outs = outs[:min(len(outs), 4)]
 	if err := placeWindows(outs); err != nil {
 		fmt.Fprintln(os.Stderr, "macoine:", err)
 	}
 	pid, err := startVM(args[0], max(len(outs), 1))
 	if err != nil {
-		_ = exec.Command("swaynag", "-t", "warning", "-m", "macOS did not start: "+err.Error(),
-			"-B", "Restart into Linux", "systemctl reboot").Run()
+		_ = nag("macOS did not start: " + err.Error()).Run()
 		return err
 	}
+	dir := vmDir(args[0])
+	resets := 0
 	for {
 		if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); err != nil {
 			return run("systemctl", "poweroff")
 		}
+		rememberScreens(screens()...)
+		// OpenCore halts on a critical error, and the screen stays on the
+		// firmware's logo: once here, failing to read its own first driver
+		// from a disk that read fine the boots before and after. The guest
+		// starts over, three times at most.
+		b, _ := os.ReadFile(filepath.Join(dir, "logs", "serial.log"))
+		if halts := bytes.Count(b, []byte("Halting on critical error")); halts > resets {
+			resets++
+			if resets > 3 {
+				_ = nag("macOS's boot loader (OpenCore) halted 4 times: see the VM's logs/serial.log").Start()
+			} else if _, err := qmp(filepath.Join(dir, "qmp.sock"), `{"execute":"system_reset"}`); err != nil {
+				fmt.Fprintln(os.Stderr, "macoine: resetting the VM after OpenCore halted:", err)
+			}
+		}
 		time.Sleep(2 * time.Second)
 	}
+}
+
+// nag shows msg in sway's warning bar, with a way back to Linux.
+func nag(msg string) *exec.Cmd {
+	return exec.Command("swaynag", "-t", "warning", "-m", msg, "-B", "Restart into Linux", "systemctl reboot")
+}
+
+func vmDir(vm string) string { return filepath.Join(dataRoot(), "data", "reims-ctl", "vms", vm) }
+
+// rememberScreens adds names to the screens the entry has seen
+// (~/.config/macoine/screens, one a line) and gives them all.
+func rememberScreens(names ...string) []string {
+	home, _ := os.UserHomeDir()
+	path := filepath.Join(home, ".config", "macoine", "screens")
+	b, _ := os.ReadFile(path)
+	seen := strings.Fields(string(b))
+	n := len(seen)
+	for _, s := range names {
+		if !slices.Contains(seen, s) {
+			seen = append(seen, s)
+		}
+	}
+	if len(seen) > n {
+		_ = os.WriteFile(path, []byte(strings.Join(seen, "\n")+"\n"), 0o644)
+	}
+	return seen
 }
 
 // settleScreens is sway's screens, the built-in first, once every one in want
@@ -472,7 +514,7 @@ func startVM(vm string, displays int) (int, error) {
 	if err := ctlQuiet("start", vm); err != nil {
 		return 0, err
 	}
-	dir := filepath.Join(dataRoot(), "data", "reims-ctl", "vms", vm)
+	dir := vmDir(vm)
 	b, err := os.ReadFile(filepath.Join(dir, "qemu.pid"))
 	if err != nil {
 		return 0, err
@@ -509,6 +551,27 @@ func pinVCPUs(sock string, cpus []int) error {
 
 // vcpuThreads asks QEMU over QMP for each vCPU's thread, by vCPU index.
 func vcpuThreads(sock string) ([]int, error) {
+	ret, err := qmp(sock, `{"execute":"query-cpus-fast"}`)
+	if err != nil {
+		return nil, err
+	}
+	var cpus []struct {
+		Index  int `json:"cpu-index"`
+		Thread int `json:"thread-id"`
+	}
+	if err := json.Unmarshal(ret, &cpus); err != nil {
+		return nil, err
+	}
+	sort.Slice(cpus, func(i, j int) bool { return cpus[i].Index < cpus[j].Index })
+	threads := make([]int, len(cpus))
+	for i, c := range cpus {
+		threads[i] = c.Thread
+	}
+	return threads, nil
+}
+
+// qmp runs one command on QEMU's QMP socket and gives what it returns.
+func qmp(sock, cmd string) (json.RawMessage, error) {
 	var c net.Conn
 	var err error
 	for range 20 { // QEMU opens its QMP socket as it starts
@@ -538,7 +601,7 @@ func vcpuThreads(sock string) ([]int, error) {
 	if err := reply(); err != nil { // the greeting
 		return nil, err
 	}
-	for _, cmd := range []string{`{"execute":"qmp_capabilities"}`, `{"execute":"query-cpus-fast"}`} {
+	for _, cmd := range []string{`{"execute":"qmp_capabilities"}`, cmd} {
 		if _, err := c.Write([]byte(cmd)); err != nil {
 			return nil, err
 		}
@@ -549,19 +612,7 @@ func vcpuThreads(sock string) ([]int, error) {
 			return nil, fmt.Errorf("QMP: %s", e)
 		}
 	}
-	var cpus []struct {
-		Index  int `json:"cpu-index"`
-		Thread int `json:"thread-id"`
-	}
-	if err := json.Unmarshal(msg["return"], &cpus); err != nil {
-		return nil, err
-	}
-	sort.Slice(cpus, func(i, j int) bool { return cpus[i].Index < cpus[j].Index })
-	threads := make([]int, len(cpus))
-	for i, c := range cpus {
-		threads[i] = c.Thread
-	}
-	return threads, nil
+	return msg["return"], nil
 }
 
 // protect keeps the VM's RAM out of swap and zram and puts its CPU time before
@@ -691,9 +742,8 @@ ExecStart=/usr/bin/sway -c %s
 `, user, swayConf)
 }
 
-// swayConf starts the VM, naming the screens install saw; mode run places the
-// windows on the screens sway has as it starts.
-func swayConf(bin, vm string, screens []string) string {
+// swayConf starts the VM; mode run places its windows on the screens sway has.
+func swayConf(bin, vm string) string {
 	var b strings.Builder
 	b.WriteString(`# The macOS entry's session: macOS full screen on every screen, nothing else.
 # macoine mode install wrote this file.
@@ -710,6 +760,6 @@ bindsym --locked XF86AudioMicMute exec wpctl set-mute @DEFAULT_AUDIO_SOURCE@ tog
 bindsym --locked XF86MonBrightnessUp exec brightnessctl set 5%+
 bindsym --locked XF86MonBrightnessDown exec brightnessctl set 5%-
 `)
-	fmt.Fprintf(&b, "exec %s\n", strings.Join(append([]string{bin, "mode", "run", vm}, screens...), " "))
+	fmt.Fprintf(&b, "exec %s mode run %s\n", bin, vm)
 	return b.String()
 }
