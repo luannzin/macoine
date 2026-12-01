@@ -59,17 +59,15 @@ ssh-copy-id -i ~/.ssh/macoine_vm -p 2222 USER@127.0.0.1
 scripts/tune-macos-guest.sh USER@127.0.0.1             # USER: macOS's short account name
 ```
 
+It turns off idle sleep, standby and Power Nap (the VM has no ACPI S3: idle sleep only reaches a
+dark wake) and automatic installs of macOS updates: reims-vgpu's guest drivers support the
+releases upstream has tested, so update once it does. macOS's look stays as Apple ships it;
+Reduce Transparency and Reduce Motion (Accessibility → Display) take blur and animation work off
+a weak GPU, at the cost of that look.
+
 With `--no-spotlight` before the address it also turns Spotlight's indexing off on every volume:
 Spotlight and Finder's search then find only what was indexed before (`sudo mdutil -a -i on` in
 macOS turns it back on).
-
-It turns on Reduce Transparency and Reduce Motion (the host's GPU draws every blur and animation
-through a Metal-to-Vulkan translation), turns off idle sleep, standby and Power Nap (the VM has no
-ACPI S3: idle sleep only reaches a dark wake), and turns off automatic installs of macOS updates:
-reims-vgpu's guest drivers support the releases upstream has tested, so update once it does.
-Reduce Transparency makes Tahoe's menus, Dock and sidebars opaque, which some find plain:
-`defaults write com.apple.universalaccess reduceTransparency -bool false` in macOS, then logging
-out and in, brings the glass back (its cost on an iGPU is not measured here).
 
 `macoine start` sizes the VM for a desktop each time, undoing the macOS entry's settings, which
 need the entry's 1 GiB pages and isolated CPUs; `macoine ctl start` starts it as last set. Once
@@ -121,7 +119,14 @@ The entry boots the same kernel into a Linux that runs nothing but the VM:
   under memory pressure) or power daemon (auto-cpufreq, power-profiles-daemon, TLP: they would
   undo the performance governor). They are back at the next Linux boot.
 - **GPU**: no desktop, no compositing: sway shows macOS's displays full screen, one per screen
-  (display *i* on screen *i*), and the GPU runs its full-screen 3D power profile.
+  (display *i* on screen *i*, the built-in one first), and the GPU runs its full-screen 3D power
+  profile. The entry counts the screens sway has as it starts, waiting up to 5 s for every
+  screen it has seen (`~/.config/macoine/screens`: an HDMI screen can come up seconds after sway
+  does, and one unplugged since costs those 5 s); a screen plugged in later needs the next boot.
+- If sway can't start (twice here it found the GPU still taken as the boot splash quit), the
+  session tries again, and after 5 failures in a minute restarts the PC, into Linux. If
+  OpenCore halts (once here it failed to read its own first driver, from a disk that read fine
+  before and after), the entry resets the VM, up to 3 times.
 - **Network**: passt instead of QEMU's built-in SLIRP: 3.2–3.4 Gbit/s host to guest here.
 - The VM's RAM never goes to swap or zram, its CPU time comes first, and the OOM killer takes
   other processes before it.
@@ -179,11 +184,12 @@ Linux's own entry is untouched and stays the default, until `mode default macos`
 for 5 seconds. `install` writes five files (`/etc/grub.d/42_macoine`, and in
 `/etc/systemd/system` `macoine.target`, `macoine-session.service` and `macoine-linux.service`,
 which restarts into Linux once; `/etc/polkit-1/rules.d/49-macoine.rules` lets the entry's user
-start that one unit with no password) and copies `macoine` to `~/.local/bin`; `remove` deletes the
-five files and makes Linux the default again. `mode default` sets `GRUB_DEFAULT=saved` in
-`/etc/default/grub` the first time, keeping the file as it was beside it (`.macoine-bak`). The
-entry sets the VM's RAM, vCPUs, topology and borderless windows as it starts it; `macoine start`
-sets a desktop's back: one display, in a window.
+start that one unit with no password) and copies `macoine` to `~/.local/bin` (run again, it
+refreshes the copy and `~/.config/macoine/sway.conf`, and asks for sudo only where the five files
+would change or it cannot read them: Ubuntu keeps `/etc/polkit-1/rules.d` from users); `remove` deletes the five files and makes Linux the default again. `mode default`
+sets `GRUB_DEFAULT=saved` in `/etc/default/grub` the first time, keeping the file as it was beside
+it (`.macoine-bak`). The entry sets the VM's RAM, vCPUs, topology and borderless windows as it
+starts it; `macoine start` sets a desktop's back: one display, in a window.
 
 The entry logs its user in with no password, into a session that runs only the VM; macOS asks for
 its own. Where that is not acceptable, leave Linux the default.
