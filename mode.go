@@ -20,19 +20,48 @@ import (
 
 // The macOS entry: a GRUB entry that boots Linux into macoine.target, whose
 // session runs sway with nothing in it but the VM, full screen on every screen.
-// Its command line sets the VM's RAM aside as 1 GiB pages and its CPUs apart
-// from Linux's scheduler. Linux's own entry stays the default.
+// Its command line sets the VM's CPUs apart from Linux's scheduler and, with
+// --pages 1g, the VM's RAM aside as 1 GiB pages. Linux's own entry stays the
+// default.
 const (
 	entryID     = "macoine-macos"
 	grubFile    = "/etc/grub.d/42_macoine"
 	targetFile  = "/etc/systemd/system/macoine.target"
 	sessionFile = "/etc/systemd/system/macoine-session.service"
-	gibPages    = "/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages"
-	// hostKeepGiB stays with Linux in the macOS entry: the kernel, sway, QEMU
-	// beside the guest's RAM (about 0.2 GiB measured), and the GPU memory the
-	// guest's work spills out of an iGPU's carve-out into RAM.
-	hostKeepGiB = 4
+	// linuxFile restarts into Linux once, whatever the menu's default is, and
+	// polkitFile lets the entry's user start it with no password: the entry's
+	// way back (its key and its failure dialog) even where macOS is the default.
+	linuxFile  = "/etc/systemd/system/macoine-linux.service"
+	polkitFile = "/etc/polkit-1/rules.d/49-macoine.rules"
+	gibPages   = "/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages"
 )
+
+// hostKeepGiB is what stays with Linux in the macOS entry: the kernel, sway,
+// QEMU beside the guest's RAM (about 0.2 GiB measured), and the GPU memory the
+// guest's work takes. 4 GiB where the GPU has 2 GiB or more of memory of its
+// own (an iGPU's carve-out, 4 GiB on the laptop, holds most of it); 5 GiB
+// below that, where it comes out of RAM as GTT: reims-vgpu alone lets its
+// IOSurface caches grow to half the memory the GPU shares with the CPU (2.4 GiB
+// on a 16 GB desktop with a 512 MiB carve-out). A first value, not yet measured
+// under the guest's heaviest use (scripts/measure-host.sh).
+func hostKeepGiB(gpuOwnBytes uint64) int {
+	if gpuOwnBytes >= 2<<30 {
+		return 4
+	}
+	return 5
+}
+
+// gpuOwnBytes is the memory amdgpu's GPUs have of their own (an iGPU's
+// carve-out, a card's VRAM), 0 where no amdgpu GPU says.
+func gpuOwnBytes() uint64 {
+	paths, _ := filepath.Glob("/sys/class/drm/card*/device/mem_info_vram_total")
+	var n uint64
+	for _, p := range paths {
+		v, _ := strconv.ParseUint(readTrim(p), 10, 64)
+		n += v
+	}
+	return n
+}
 
 // entryMasks are units the macOS entry keeps from starting (systemd.mask= on
 // its command line, for that boot alone): timers' jobs and snap refreshes
@@ -61,11 +90,16 @@ func mode(args []string) error {
 			return err
 		}
 		return restart()
+	case "default":
+		if len(args) != 1 || (args[0] != "macos" && args[0] != "linux") {
+			return errors.New("mode default macos|linux")
+		}
+		return sudoSelf("system-default", args[0])
 	case "status":
 		return modeStatus()
 	case "run": // the entry's session runs this
 		return modeRun(args)
-	case "system-install", "system-remove", "system-boot": // as root, through sudo
+	case "system-install", "system-remove", "system-boot", "system-default": // as root, through sudo
 		if os.Geteuid() != 0 {
 			return fmt.Errorf("mode %s runs as root (macoine mode %s runs it through sudo)", sub, strings.TrimPrefix(sub, "system-"))
 		}
@@ -74,22 +108,30 @@ func mode(args []string) error {
 			return systemInstall(args)
 		case "system-remove":
 			return systemRemove()
+		case "system-default":
+			return systemDefault(args)
 		}
 		return systemBoot()
 	}
-	return errors.New("mode: install, boot, status or remove")
+	return errors.New("mode: install, boot, default, status or remove")
 }
 
 // plan is what the macOS entry gives the VM on this host.
 type plan struct {
-	MemGiB  int   // guest RAM, all on 1 GiB pages Linux sets aside at boot
-	Host    []int // CPUs Linux keeps: the first two cores
-	CPUs    []int // host CPUs only the vCPUs run on: all the other cores
-	Threads int   // threads a core among them (2 with SMT), 0 where they differ
+	MemGiB int // guest RAM
+	// GiBPages: the guest's RAM is 1 GiB pages Linux sets aside at boot (one
+	// TLB entry a GiB, but reims-vgpu then copies every IOSurface for the GPU:
+	// it maps them in place only from RAM in pages of the host's size).
+	// Without, a memfd QEMU puts on 2 MiB transparent huge pages as it starts,
+	// where a fresh boot's free memory has them to give.
+	GiBPages bool
+	Host     []int // CPUs Linux keeps: the first two cores
+	CPUs     []int // host CPUs only the vCPUs run on: all the other cores
+	Threads  int   // threads a core among them (2 with SMT), 0 where they differ
 }
 
-func makePlan(memGiB float64, cores [][]int) plan {
-	p := plan{MemGiB: max(int(memGiB)-hostKeepGiB, 4)}
+func makePlan(memGiB float64, cores [][]int, keepGiB int) plan {
+	p := plan{MemGiB: max(int(memGiB)-keepGiB, 4), GiBPages: true}
 	if len(cores) >= 4 {
 		p.Host = slices.Concat(cores[:2]...)
 		p.Threads = len(cores[2])
@@ -115,6 +157,13 @@ func (p plan) smp() string {
 	return fmt.Sprintf("-smp cores=%d,threads=%d", len(p.CPUs)/p.Threads, p.Threads)
 }
 
+func (p plan) pages() string {
+	if p.GiBPages {
+		return "1 GiB"
+	}
+	return "2 MiB transparent huge"
+}
+
 func (p plan) vcpus() int {
 	if len(p.CPUs) > 0 {
 		return len(p.CPUs)
@@ -127,7 +176,10 @@ func (p plan) vcpus() int {
 // Devices' interrupts go to Linux's CPUs (irqaffinity): left to the default,
 // they land on any CPU, the vCPUs' among them.
 func (p plan) kernelArgs() string {
-	a := []string{"systemd.unit=macoine.target", "hugepagesz=1G", fmt.Sprintf("hugepages=%d", p.MemGiB)}
+	a := []string{"systemd.unit=macoine.target"}
+	if p.GiBPages {
+		a = append(a, "hugepagesz=1G", fmt.Sprintf("hugepages=%d", p.MemGiB))
+	}
 	if l := cpuList(p.CPUs); l != "" {
 		a = append(a, "isolcpus=domain,managed_irq,"+l, "nohz_full="+l, "rcu_nocbs="+l, "irqaffinity="+cpuList(p.Host))
 	}
@@ -138,6 +190,17 @@ func (p plan) kernelArgs() string {
 }
 
 func modeInstall(args []string) error {
+	gib := true
+	if len(args) >= 2 && args[0] == "--pages" {
+		switch args[1] {
+		case "1g":
+		case "thp":
+			gib = false
+		default:
+			return fmt.Errorf("--pages: 1g or thp, not %q", args[1])
+		}
+		args = args[2:]
+	}
 	vm, err := pickVM(args)
 	if err != nil {
 		return err
@@ -151,17 +214,21 @@ func modeInstall(args []string) error {
 		return errors.New("the macOS entry needs Linux 7.2 or later in /boot (Ubuntu 26.04: sudo apt install linux-oem-26.04b)")
 	}
 	// sway is the session; passt the network (reims-ctl falls back to SLIRP
-	// without it); brightnessctl the screen's brightness keys.
+	// without it); brightnessctl the screen's brightness keys; XWayland the
+	// VM's windows where sway has no fifo-v1 (Debian 13's 1.10), on which SDL
+	// 3.4 opens them through X11.
 	var missing []string
-	for _, tool := range []string{"sway", "passt", "brightnessctl"} {
+	for tool, pkg := range map[string]string{"sway": "sway", "passt": "passt", "brightnessctl": "brightnessctl", "Xwayland": "xwayland"} {
 		if _, err := exec.LookPath(tool); err != nil {
-			missing = append(missing, tool)
+			missing = append(missing, pkg)
 		}
 	}
+	sort.Strings(missing)
 	if len(missing) > 0 {
 		return fmt.Errorf("the macOS entry needs: sudo apt install %s", strings.Join(missing, " "))
 	}
-	p := makePlan(memInfoGiB("MemTotal:"), cores())
+	p := makePlan(memInfoGiB("MemTotal:"), cores(), hostKeepGiB(gpuOwnBytes()))
+	p.GiBPages = gib
 	home, _ := os.UserHomeDir()
 	bin := filepath.Join(home, ".local", "bin", "macoine")
 	if err := copySelf(bin); err != nil {
@@ -181,9 +248,10 @@ func modeInstall(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("\nmacOS entry for %s: %d GiB on 1 GiB pages, %d vCPUs on host CPUs %s; Linux keeps the rest.\n"+
-		"Kernel command line: %s\nsudo now writes %s, %s and %s, then runs update-grub.\n\n",
-		vm, p.MemGiB, p.vcpus(), or(cpuList(p.CPUs), "shared"), p.kernelArgs(), grubFile, targetFile, sessionFile)
+	fmt.Printf("\nmacOS entry for %s: %d GiB on %s pages, %d vCPUs on host CPUs %s; Linux keeps the rest.\n"+
+		"Kernel command line: %s\nsudo now writes %s, %s, %s, %s and %s, then runs update-grub.\n\n",
+		vm, p.MemGiB, p.pages(), p.vcpus(), or(cpuList(p.CPUs), "shared"), p.kernelArgs(),
+		grubFile, targetFile, sessionFile, linuxFile, polkitFile)
 	return run("sudo", bin, "mode", "system-install", u.Username, conf, p.kernelArgs())
 }
 
@@ -229,6 +297,8 @@ func systemInstall(args []string) error {
 		{grubFile, grubScript(args[2]), 0o755},
 		{targetFile, targetUnit, 0o644},
 		{sessionFile, sessionUnit(args[0], args[1]), 0o644},
+		{linuxFile, linuxUnit, 0o644},
+		{polkitFile, polkitRule(args[0]), 0o644},
 	}
 	for _, f := range files {
 		if err := os.WriteFile(f.path, []byte(f.text), f.perm); err != nil {
@@ -247,7 +317,12 @@ func systemInstall(args []string) error {
 }
 
 func systemRemove() error {
-	for _, f := range []string{grubFile, targetFile, sessionFile} {
+	if b, err := os.ReadFile(defaultGrub); err == nil {
+		if _, changed := savedDefault(string(b)); !changed {
+			_ = run("grub-set-default", "0") // Linux, should macOS have been the default
+		}
+	}
+	for _, f := range []string{grubFile, targetFile, sessionFile, linuxFile, polkitFile} {
 		if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -260,6 +335,64 @@ func systemRemove() error {
 	}
 	fmt.Println("\nRemoved: the boot menu is Linux's alone again. The VM keeps its settings (macoine ctl set changes them).")
 	return nil
+}
+
+const defaultGrub = "/etc/default/grub"
+
+// systemDefault makes the boot menu's default macOS or Linux, at every boot
+// from now on (the menu still shows, and still offers the other). GRUB keeps
+// a default it can change only at GRUB_DEFAULT=saved: the first time, the
+// line becomes that (the file as it was stays beside it, .macoine-bak), and
+// Linux's entry, the menu's first, stays the saved default until macos.
+func systemDefault(args []string) error {
+	if len(args) != 1 {
+		return errors.New("mode system-default macos|linux")
+	}
+	b, err := os.ReadFile(defaultGrub)
+	if err != nil {
+		return err
+	}
+	if text, changed := savedDefault(string(b)); changed {
+		if _, err := os.Stat(defaultGrub + ".macoine-bak"); errors.Is(err, os.ErrNotExist) {
+			if err := os.WriteFile(defaultGrub+".macoine-bak", b, 0o644); err != nil {
+				return err
+			}
+		}
+		if err := os.WriteFile(defaultGrub, []byte(text), 0o644); err != nil {
+			return err
+		}
+		if err := run("update-grub"); err != nil {
+			return err
+		}
+	}
+	entry := "0"
+	if args[0] == "macos" {
+		if _, err := os.Stat(grubFile); err != nil {
+			return errors.New("no macOS entry: macoine mode install first")
+		}
+		entry = entryID
+	}
+	if err := run("grub-set-default", entry); err != nil {
+		return err
+	}
+	fmt.Printf("The boot menu's default is now %s; the menu still shows for 5 seconds with the other.\n", map[string]string{"macos": "macOS", "linux": "Linux"}[args[0]])
+	return nil
+}
+
+// savedDefault turns /etc/default/grub's GRUB_DEFAULT line to saved, and
+// says whether it changed anything; a file with no such line gets one.
+func savedDefault(text string) (string, bool) {
+	lines := strings.Split(text, "\n")
+	for i, l := range lines {
+		if strings.HasPrefix(strings.TrimSpace(l), "GRUB_DEFAULT=") {
+			if strings.TrimSpace(l) == "GRUB_DEFAULT=saved" {
+				return text, false
+			}
+			lines[i] = "GRUB_DEFAULT=saved"
+			return strings.Join(lines, "\n"), true
+		}
+	}
+	return "GRUB_DEFAULT=saved\n" + text, true
 }
 
 func systemBoot() error {
@@ -295,15 +428,15 @@ func modeStatus() error {
 		}
 		fmt.Printf("macOS entry: installed (%s)\nits command line adds: %s\n", grubFile, args)
 	}
-	p := makePlan(memInfoGiB("MemTotal:"), cores())
+	p := makePlan(memInfoGiB("MemTotal:"), cores(), hostKeepGiB(gpuOwnBytes()))
 	fmt.Printf("this host's plan: %d GiB, %d vCPUs on CPUs %s\n", p.MemGiB, p.vcpus(), or(cpuList(p.CPUs), "shared"))
 	cmdline, _ := os.ReadFile("/proc/cmdline")
 	if strings.Contains(string(cmdline), "systemd.unit=macoine.target") {
 		// What Linux has left beside the VM, against the margin hostKeepGiB keeps.
 		fmt.Printf("running in the macOS entry: isolated CPUs %s, free 1 GiB pages %s, "+
-			"MemAvailable %.1f GiB, GPU memory in use %.1f GiB\n",
-			readTrim("/sys/devices/system/cpu/isolated"), readTrim(gibPages),
-			memInfoGiB("MemAvailable:"), gttUsedGiB())
+			"MemAvailable %.1f GiB, GPU memory in use %.1f GiB, shmem on 2 MiB pages %.1f GiB\n",
+			readTrim("/sys/devices/system/cpu/isolated"), or(readTrim(gibPages), "0"),
+			memInfoGiB("MemAvailable:"), gttUsedGiB(), memInfoGiB("ShmemHugePages:"))
 	}
 	return nil
 }
@@ -343,10 +476,20 @@ func modeRun(args []string) error {
 		_ = syscall.Exec(sr, []string{sr, "--user", "--scope", "--quiet", self, "mode", "run", args[0]},
 			append(os.Environ(), "MACOINE_SCOPE=1"))
 	}
-	pid, err := startVM(args[0])
+	traceFirstStart(args[0])
+	pid, err := startWithRetries(args[0])
 	if err != nil {
+		note := exec.Command("swaynag", "-t", "warning", "-m", "macOS did not start. Writing a report, about a minute: a window may open and close.")
+		_ = note.Start()
+		if dir := failureReport(args[0], err); dir != "" {
+			err = fmt.Errorf("(report in %s) %w", dir, err)
+		}
+		if note.Process != nil {
+			_ = note.Process.Kill()
+			_, _ = note.Process.Wait()
+		}
 		_ = exec.Command("swaynag", "-t", "warning", "-m", "macOS did not start: "+err.Error(),
-			"-B", "Restart into Linux", "systemctl reboot").Run()
+			"-B", "Restart into Linux", toLinux).Run()
 		return err
 	}
 	for {
@@ -357,17 +500,219 @@ func modeRun(args []string) error {
 	}
 }
 
+// attemptsLog is where the entry's starts of this boot say how each went.
+func attemptsLog() string { return filepath.Join(dataRoot(), "entry-attempts.log") }
+
+func logAttempt(format string, a ...any) {
+	f, err := os.OpenFile(attemptsLog(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	up := strings.Fields(readTrim("/proc/uptime"))
+	fmt.Fprintf(f, "%s up %ss: %s\n", time.Now().Format("2006-01-02 15:04:05.000"), or(strings.Join(up[:min(len(up), 1)], ""), "?"), fmt.Sprintf(format, a...))
+}
+
+// startWithRetries starts the VM as the entry does, and where that fails,
+// once more 3 s later, then by QEMU's own command outside reims-ctl's start
+// (startDirect). On the 16 GB desktop the entry's first start, seconds into
+// the boot, ended in "rvg_graphics_device_create: invalid argument" three
+// boots of three, and the same command started 2 s later, run directly
+// (README, "Set here and not measured yet"): which of the two it takes says
+// whether the time or
+// reims-ctl's launch is what the first start trips on. Each try goes to
+// attemptsLog.
+func startWithRetries(vm string) (int, error) {
+	var errs []string
+	for i, direct := range []bool{false, false, true} {
+		if i > 0 {
+			time.Sleep(3 * time.Second)
+		}
+		how := map[bool]string{false: "reims-ctl start", true: "QEMU's command, directly"}[direct]
+		pid, err := startVM(vm, direct)
+		if err == nil {
+			logAttempt("try %d (%s): started, pid %d", i+1, how, pid)
+			return pid, nil
+		}
+		last := strings.TrimSpace(err.Error())
+		if j := strings.LastIndex(last, "\n"); j >= 0 {
+			last = last[j+1:]
+		}
+		logAttempt("try %d (%s): failed: %s", i+1, how, last)
+		errs = append(errs, err.Error())
+		if pid != 0 { // started, and what came after (pinning) failed: no second VM
+			return pid, err
+		}
+	}
+	return 0, errors.New(errs[len(errs)-1])
+}
+
+// startDirect starts the VM by the command reims-ctl prints for it, in the
+// scope reims-ctl would give it and a session of its own, its output at the
+// end of the VM's log; an error where QEMU is not running 4 s on.
+func startDirect(vm, dir string) error {
+	c := ctlCommand("command", vm)
+	c.Stdin, c.Stdout, c.Stderr = nil, nil, nil
+	script, err := c.Output()
+	if err != nil {
+		return fmt.Errorf("reims-ctl command: %w", err)
+	}
+	path := filepath.Join(dir, "qemu-direct.sh")
+	if err := os.WriteFile(path, script, 0o755); err != nil {
+		return err
+	}
+	log, err := os.OpenFile(filepath.Join(dir, "logs", "qemu.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer log.Close()
+	fmt.Fprintf(log, "\nmacoine started %s directly at %s\n", vm, time.Now().Format(time.RFC3339))
+	q := exec.Command("systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit=reims-ctl-"+vm+".scope", "--", "sh", path)
+	q.Stdout, q.Stderr = log, log
+	q.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := q.Start(); err != nil {
+		return err
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- q.Wait() }()
+	select {
+	case err := <-exited:
+		return fmt.Errorf("QEMU exited at once (%v): see the end of %s", err, log.Name())
+	case <-time.After(4 * time.Second):
+		return nil
+	}
+}
+
+// traceFirstStart, where the file trace-next-start is in the data root (it
+// is taken away first: once), runs the boot's first start under strace, with
+// -snapshot so it writes nothing to the VM's disks, and ends it after 25 s
+// whether it failed or the guest began to boot: the system calls of the start
+// that fails, where a later one does not. Its files go to entry-failures.
+func traceFirstStart(vm string) {
+	flag := filepath.Join(dataRoot(), "trace-next-start")
+	if os.Remove(flag) != nil {
+		return
+	}
+	strace, err := exec.LookPath("strace")
+	if err != nil {
+		return
+	}
+	dir := filepath.Join(dataRoot(), "entry-failures", time.Now().Format("20060102-150405")+"-first-start")
+	if os.MkdirAll(dir, 0o755) != nil {
+		return
+	}
+	p := makePlan(memInfoGiB("MemTotal:"), cores(), hostKeepGiB(gpuOwnBytes()))
+	displays := min(max(len(screens()), 1), 4)
+	if err := ctlQuiet("set", vm, "--memory", fmt.Sprintf("%dG", p.MemGiB), "--cpus", strconv.Itoa(p.vcpus()),
+		"--displays", strconv.Itoa(displays), "--borderless", "true", "--extra-args", strings.TrimSpace(p.smp()+" -snapshot"),
+		"--env", "REIMS_VGPU_WINDOW=", "--env", "SDL_VIDEODRIVER="); err != nil {
+		logAttempt("traced first start: not set up: %v", err)
+		return
+	}
+	c := ctlCommand("start", vm)
+	args := append([]string{"-k", "5", "20", strace, "--kill-on-exit", "-f", "-tt", "-s", "300",
+		"-e", "trace=!futex,ppoll,poll,epoll_wait,clock_nanosleep,sched_yield",
+		"-o", filepath.Join(dir, "strace.txt"), c.Path}, c.Args[1:]...)
+	t := exec.Command("timeout", args...)
+	t.Env = c.Env
+	began := time.Now()
+	out, err := t.CombinedOutput()
+	_ = os.WriteFile(filepath.Join(dir, "reims-ctl-output.txt"), out, 0o644)
+	if b, e := os.ReadFile(filepath.Join(dataRoot(), "data", "reims-ctl", "vms", vm, "logs", "qemu.log")); e == nil {
+		_ = os.WriteFile(filepath.Join(dir, "qemu.log"), b, 0o644)
+	}
+	logAttempt("traced first start (-snapshot, ended after 25 s at most, strace taking no SIGTERM): %s after %.1f s; files in %s",
+		or(errText(err), "exit 0"), time.Since(began).Seconds(), dir)
+	// QEMU is gone with strace; its scope may take a moment to go.
+	time.Sleep(2 * time.Second)
+}
+
+// failureReport keeps what a failed start in the entry leaves to read back in
+// Linux, in a directory it answers ("" where it made none): the error, the
+// kernel's command line, the session's environment, limits and devices, and,
+// where strace is installed, the system calls of one more start of the VM's
+// QEMU (its command as reims-ctl prints it), which names the call that failed
+// where the library's own log says nothing. That start ends by itself as the
+// first did, or after 30 s.
+func failureReport(vm string, cause error) string {
+	dir := filepath.Join(dataRoot(), "entry-failures", time.Now().Format("20060102-150405"))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return ""
+	}
+	_ = os.WriteFile(filepath.Join(dir, "error.txt"), []byte(cause.Error()+"\n"), 0o644)
+	state := `cat /proc/cmdline; echo; env | sort; echo; ulimit -a; echo; id; echo
+grep -E "Cpus_allowed_list|Mems_allowed_list" /proc/self/status; cat /proc/self/cgroup; echo
+ls -la /dev/kvm /dev/udmabuf /dev/dri/ 2>&1; getfacl -p /dev/kvm /dev/udmabuf 2>&1; echo
+loginctl show-session "$XDG_SESSION_ID" 2>&1; echo
+grep -E "MemTotal|MemFree|MemAvailable|Shmem|HugePages|Hugepagesize" /proc/meminfo
+cat /sys/kernel/mm/transparent_hugepage/shmem_enabled /sys/devices/system/cpu/isolated /sys/devices/system/cpu/nohz_full 2>&1`
+	if out, err := exec.Command("sh", "-c", state).CombinedOutput(); err == nil || len(out) > 0 {
+		_ = os.WriteFile(filepath.Join(dir, "state.txt"), out, 0o644)
+	}
+	strace, err := exec.LookPath("strace")
+	if err != nil {
+		return dir
+	}
+	c := ctlCommand("command", vm)
+	c.Stdin, c.Stdout, c.Stderr = nil, nil, nil
+	script, err := c.Output()
+	if err != nil {
+		return dir
+	}
+	path := filepath.Join(dir, "qemu.sh")
+	if err := os.WriteFile(path, script, 0o755); err != nil {
+		return dir
+	}
+	// --kill-on-exit: QEMU ends with strace, where it started after all.
+	t := exec.Command("timeout", "-k", "5", "30", strace, "--kill-on-exit", "-f", "-tt", "-s", "300",
+		"-e", "trace=!futex,ppoll,poll,epoll_wait,clock_nanosleep,sched_yield",
+		"-o", filepath.Join(dir, "strace.txt"), "sh", path)
+	began := time.Now()
+	out, err := t.CombinedOutput()
+	_ = os.WriteFile(filepath.Join(dir, "qemu-output.txt"), out, 0o644)
+	summary := fmt.Sprintf("traced start: %s after %.1f s\n", or(errText(err), "exit 0"), time.Since(began).Seconds())
+	// One more start with the guest's RAM a private mapping, which the GPU
+	// device leaves out of its memory map (it then copies IOSurfaces), and
+	// -snapshot, so nothing it writes reaches the disks: it runs until the
+	// timeout ends it where the device is made without the map, which says
+	// whether the map is what the first start's device refused.
+	if alt := strings.Replace(string(script), "share=on,", "share=off,", 1); alt != string(script) {
+		alt = strings.TrimRight(alt, "\n") + " \\\n  -snapshot\n"
+		altPath := filepath.Join(dir, "qemu-nomap.sh")
+		if os.WriteFile(altPath, []byte(alt), 0o755) == nil {
+			began = time.Now()
+			out, err = exec.Command("timeout", "-k", "5", "25", "sh", altPath).CombinedOutput()
+			_ = os.WriteFile(filepath.Join(dir, "qemu-nomap-output.txt"), out, 0o644)
+			summary += fmt.Sprintf("start without the memory map: %s after %.1f s (exit status 124: it ran until the timeout)\n",
+				or(errText(err), "exit 0"), time.Since(began).Seconds())
+		}
+	}
+	_ = os.WriteFile(filepath.Join(dir, "summary.txt"), []byte(summary), 0o644)
+	return dir
+}
+
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
 // startVM sets the VM up for the entry and starts it: its RAM is the 1 GiB
 // pages Linux set aside at boot, its vCPUs pinned to the isolated CPUs, sibling
 // threads as the guest's topology has them, and a borderless window per screen
 // (and a window at all: a headless start may have left REIMS_VGPU_WINDOW=0).
 // The settings stay; macoine start puts a desktop's back.
-func startVM(vm string) (int, error) {
-	pages, _ := strconv.Atoi(readTrim(gibPages))
-	if pages < 4 {
-		return 0, fmt.Errorf("Linux set aside %d 1 GiB pages for macOS, not the entry's hugepages=", pages)
+func startVM(vm string, direct bool) (int, error) {
+	p := makePlan(memInfoGiB("MemTotal:"), cores(), hostKeepGiB(gpuOwnBytes()))
+	mem := p.MemGiB // on transparent huge pages, where the entry sets no 1 GiB ones aside
+	if cmdline, _ := os.ReadFile("/proc/cmdline"); strings.Contains(string(cmdline), "hugepagesz=1G") {
+		pages, _ := strconv.Atoi(readTrim(gibPages))
+		if pages < 4 {
+			return 0, fmt.Errorf("Linux set aside %d 1 GiB pages for macOS, not the entry's hugepages=", pages)
+		}
+		mem = pages
 	}
-	p := makePlan(memInfoGiB("MemTotal:"), cores())
 	// The isolated CPUs are the plan's where the entry boots the host it was
 	// installed on; elsewhere (SMT turned off since) the vCPUs still go on
 	// them, in their order, with reims-ctl's flat topology.
@@ -379,20 +724,22 @@ func startVM(vm string) (int, error) {
 		}
 	}
 	displays := min(max(len(screens()), 1), 4)
-	if err := ctlQuiet("set", vm, "--memory", fmt.Sprintf("%dG", pages), "--cpus", strconv.Itoa(or(len(pin), p.vcpus())),
+	// SDL_VIDEODRIVER cleared: a desktop's x11 (macoine start on GNOME) is
+	// not sway's; SDL picks there.
+	if err := ctlQuiet("set", vm, "--memory", fmt.Sprintf("%dG", mem), "--cpus", strconv.Itoa(or(len(pin), p.vcpus())),
 		"--displays", strconv.Itoa(displays), "--borderless", "true", "--extra-args", extra,
-		"--env", "REIMS_VGPU_WINDOW="); err != nil {
-		return 0, err
-	}
-	if err := ctlQuiet("start", vm); err != nil {
+		"--env", "REIMS_VGPU_WINDOW=", "--env", "SDL_VIDEODRIVER="); err != nil {
 		return 0, err
 	}
 	dir := filepath.Join(dataRoot(), "data", "reims-ctl", "vms", vm)
-	b, err := os.ReadFile(filepath.Join(dir, "qemu.pid"))
-	if err != nil {
+	if direct {
+		if err := startDirect(vm, dir); err != nil {
+			return 0, err
+		}
+	} else if err := ctlQuiet("start", vm); err != nil {
 		return 0, err
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	pid, err := vmPID(vm)
 	if err != nil {
 		return 0, err
 	}
@@ -565,8 +912,11 @@ AllowIsolate=yes
 // preference, and the GPU on its full-screen 3D profile, which raises its
 // clocks fast and still lowers them idle (a GPU pinned at its top clocks takes
 // an APU's power from its CPU cores). Nothing puts them back: the entry always
-// ends in a power-off or a restart. The kernel's OOM killer takes other
-// processes before sway and the VM it starts.
+// ends in a power-off or a restart. Shmem goes on transparent huge pages where
+// a mapping asks (QEMU's guest RAM, by MADV_HUGEPAGE), so its prealloc faults
+// take 2 MiB pages and khugepaged collapses what they missed, and memory is
+// compacted before the VM starts; for that boot alone. The kernel's OOM killer
+// takes other processes before sway and the VM it starts.
 func sessionUnit(user, swayConf string) string {
 	return fmt.Sprintf(`[Unit]
 Description=macOS session (macoine)
@@ -588,9 +938,38 @@ UtmpMode=user
 Environment=XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway
 OOMScoreAdjust=-500
 ExecStartPre=+-/bin/sh -c 'for p in /sys/devices/system/cpu/cpufreq/policy*; do echo performance > "$$p/scaling_governor"; echo performance > "$$p/energy_performance_preference"; done 2>/dev/null'
+ExecStartPre=+-/bin/sh -c 'echo advise > /sys/kernel/mm/transparent_hugepage/shmem_enabled; echo 1 > /proc/sys/vm/compact_memory'
 ExecStartPre=+-/bin/sh -c 'for d in /sys/class/drm/card*/device; do [ -e "$$d/pp_power_profile_mode" ] || continue; echo manual > "$$d/power_dpm_force_performance_level" && echo 1 > "$$d/pp_power_profile_mode" || echo auto > "$$d/power_dpm_force_performance_level"; done 2>/dev/null'
 ExecStart=/usr/bin/sway -c %s
 `, user, swayConf)
+}
+
+// toLinux restarts into Linux, the boot menu's first entry, once: through
+// linuxFile's unit, else (an entry installed before it) a plain restart.
+const toLinux = "systemctl start --no-block macoine-linux.service || systemctl reboot"
+
+const linuxUnit = `[Unit]
+Description=Restart into Linux once (macoine)
+
+[Service]
+Type=oneshot
+ExecStart=-/usr/sbin/grub-reboot 0
+ExecStart=/usr/bin/systemctl reboot
+`
+
+// polkitRule lets user start linuxFile's unit, and only that, with no password.
+func polkitRule(user string) string {
+	return fmt.Sprintf(`// macoine mode install wrote this file; macoine mode remove deletes it.
+// The macOS entry's way back to Linux, for %[1]s: start macoine-linux.service.
+polkit.addRule(function(action, subject) {
+	if (action.id == "org.freedesktop.systemd1.manage-units" &&
+	    action.lookup("unit") == "macoine-linux.service" &&
+	    action.lookup("verb") == "start" &&
+	    subject.user == %[1]q) {
+		return polkit.Result.YES;
+	}
+});
+`, user)
 }
 
 // swayConf puts display i full screen on screen i (reims-vgpu titles display 0
@@ -602,8 +981,8 @@ func swayConf(bin, vm string, screens []string) string {
 default_border none
 default_floating_border none
 output * bg #000000 solid_color
-# Emergency exit: restart, into Linux (the boot menu's default).
-bindsym --locked Ctrl+Alt+Shift+BackSpace exec systemctl reboot
+# Emergency exit: restart into Linux, once, whatever the boot menu's default.
+bindsym --locked Ctrl+Alt+Shift+BackSpace exec ` + toLinux + `
 # The laptop's Fn keys work the host's speakers and screen, as on a Mac.
 bindsym --locked XF86AudioRaiseVolume exec wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+
 bindsym --locked XF86AudioLowerVolume exec wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-

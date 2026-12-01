@@ -36,17 +36,22 @@ PATH=/usr/lib/go-1.26/bin:$PATH go build       # ./macoine
 
 ```sh
 ./macoine doctor                               # the host, then reims-ctl's own checks
-./macoine ctl create mac --macos tahoe --start # a VM; or just ./macoine for reims-ctl's interface
+./macoine ctl create mac --macos tahoe --ssh-port 2222 --start   # a VM, its SSH on 127.0.0.1:2222
+./macoine                                      # or reims-ctl's interface, to make one there
 ./macoine start mac                            # on this desktop: 60% of the RAM, all but 4 CPUs
 ```
 
 Install macOS in the VM's window: Disk Utility, View → Show All Devices, erase the ~137 GB
-**QEMU NVMe Ctrl Media** as APFS (GUID), then Reinstall macOS. Afterwards
+disk as APFS (GUID), then Reinstall macOS. On the default SATA controller all three disks are
+named **QEMU HARDDISK**: erase the ~137 GB one only. The 128 MiB one is OpenCore's, attached
+writable: erased, the VM no longer boots and the Mac's identity (serial, MLB, UUID, ROM), which
+reims-ctl keeps nowhere else, goes with it; the 2.7 GB one is the installer. Afterwards
 `./macoine ctl eject mac`. In Setup Assistant, answer Screen Time with **Set Up Later**: its
 Continue spun forever here, at every login, until that pane was done.
 
 Then set macOS up for the VM, over SSH: turn on Remote Login in macOS (System Settings → General
-→ Sharing), and from Linux:
+→ Sharing), and from Linux (a VM made without `--ssh-port` has no port on the host:
+`./macoine ctl set mac --ssh-port 2222` gives it one at its next start):
 
 ```sh
 ssh-keygen -t ed25519 -N '' -f ~/.ssh/macoine_vm      # once
@@ -54,20 +59,41 @@ ssh-copy-id -i ~/.ssh/macoine_vm -p 2222 USER@127.0.0.1
 scripts/tune-macos-guest.sh USER@127.0.0.1             # USER: macOS's short account name
 ```
 
+With `--no-spotlight` before the address it also turns Spotlight's indexing off on every volume:
+Spotlight and Finder's search then find only what was indexed before (`sudo mdutil -a -i on` in
+macOS turns it back on).
+
 It turns on Reduce Transparency and Reduce Motion (the host's GPU draws every blur and animation
 through a Metal-to-Vulkan translation), turns off idle sleep, standby and Power Nap (the VM has no
 ACPI S3: idle sleep only reaches a dark wake), and turns off automatic installs of macOS updates:
 reims-vgpu's guest drivers support the releases upstream has tested, so update once it does.
+Reduce Transparency makes Tahoe's menus, Dock and sidebars opaque, which some find plain:
+`defaults write com.apple.universalaccess reduceTransparency -bool false` in macOS, then logging
+out and in, brings the glass back (its cost on an iGPU is not measured here).
 
 `macoine start` sizes the VM for a desktop each time, undoing the macOS entry's settings, which
-need the entry's 1 GiB pages and isolated CPUs; `macoine ctl start` starts it as last set.
+need the entry's 1 GiB pages and isolated CPUs; `macoine ctl start` starts it as last set. Once
+the VM runs, `macoine start` keeps its RAM out of swap and zram, puts its CPU time before the
+desktop's, and holds power-profiles-daemon on performance until QEMU exits (the desktop's own
+profile comes back by itself). On GNOME's Wayland session it opens the VM's windows through
+XWayland (`SDL_VIDEODRIVER=x11`): QEMU aborts there as SDL's Wayland window opens with libdecor's
+GTK plugin.
+
+On a desktop, the guest's RAM gets 2 MiB pages as QEMU starts only where Linux lets shmem have
+them (`shmem_enabled` at `advise`; Debian's and Ubuntu's default is `never`, and then only QEMU's
+`MADV_COLLAPSE` does it, which a busy desktop's memory fails: the VM's `qemu.log` says how much it
+got). `sudo scripts/host-tune.sh thp on` sets `advise` at every boot (`off` puts `never` back);
+only mappings that ask, such as QEMU's guest RAM, get huge pages. `macoine doctor` lists this and
+the host's other notes.
 
 ## The macOS entry
 
 ```sh
-sudo apt install sway passt brightnessctl
+sudo apt install sway passt brightnessctl xwayland
 ./macoine mode install     # one sudo prompt: "macOS (macoine)" joins the boot menu
+                           # (--pages thp: RAM on 2 MiB pages instead of 1 GiB ones, see below)
 ./macoine mode boot        # restart into macOS once, through the desktop's Restart (or pick it in the menu)
+./macoine mode default macos   # the PC starts macOS by itself from now on (linux: back to Linux)
 ./macoine mode status
 ./macoine mode remove      # one sudo prompt: the boot menu is Linux's alone again
 ```
@@ -79,6 +105,12 @@ The entry boots the same kernel into a Linux that runs nothing but the VM:
   entry drops Linux's `crashkernel=` (kdump's reserve, 512 MiB here), so Linux keeps about
   5.3 GiB; QEMU takes about 0.2 GiB beside the guest's RAM, and an iGPU's own carve-out (4 GiB
   here) holds most of the guest's GPU memory.
+- **RAM on 2 MiB pages instead** (`mode install --pages thp`): nothing set aside at boot; QEMU
+  puts a memfd on 2 MiB transparent huge pages as the VM starts, from the fresh boot's free memory
+  (the entry sets `shmem_enabled=advise` and compacts memory first, for that boot alone). Fewer
+  TLB entries saved, but reims-vgpu then maps the guest's IOSurfaces in place for the GPU: from
+  1 GiB pages it copies every one of them. Where the guest's GPU memory comes out of RAM (an
+  iGPU's small carve-out), Linux keeps 5 GiB instead of 4.
 - **CPU**: every core but the first two is taken away from Linux's scheduler (`isolcpus`,
   `nohz_full`, `rcu_nocbs`), devices' interrupts stay off them (`irqaffinity`), and each vCPU is
   pinned to one of their threads; Linux, QEMU's GPU and disk threads keep the first two cores.
@@ -93,7 +125,12 @@ The entry boots the same kernel into a Linux that runs nothing but the VM:
 - **Network**: passt instead of QEMU's built-in SLIRP: 3.2–3.4 Gbit/s host to guest here.
 - The VM's RAM never goes to swap or zram, its CPU time comes first, and the OOM killer takes
   other processes before it.
-- Shutting macOS down powers the PC off. **Ctrl+Alt+Shift+Backspace** restarts it, into Linux.
+- Shutting macOS down powers the PC off. **Ctrl+Alt+Shift+Backspace** restarts it, into Linux,
+  once, whatever the menu's default is.
+- A start that fails is tried again 3 s later, then by QEMU's own command outside reims-ctl's
+  start; `~/.local/share/macoine/entry-attempts.log` says how each went. If none starts, a bar
+  offers the restart into Linux and `~/.local/share/macoine/entry-failures/` keeps a report (the
+  session's state and, with `strace` installed, the system calls of one more start).
 
 Why not 100% of the machine: the GPU work (Metal translated to Vulkan, presenting frames) runs on
 the host's CPU and memory, beside the vCPUs. The first two cores keep that work off the vCPUs, so
@@ -115,6 +152,20 @@ one power budget):
 - passt over vhost-user: passt 2026-01-20 (Ubuntu 26.04's) dies as QEMU connects
   (`Failed to add fd to epoll`); its socket is fast enough.
 
+Set here and not measured yet, on a 16 GB desktop (a 6-core Zen 3 APU with a 512 MiB carve-out,
+Debian 13, Linux 7.3), where only a baseline was timed:
+
+- `--pages thp` against 1 GiB pages in the entry; the VM's swap and CPU protection and the
+  performance profile in `macoine start`; Mesa 26.2 against Debian's 25.0 for the VM alone
+  (`VK_DRIVER_FILES`); `-smp cores=4,threads=2` pinned against 8 flat vCPUs; AVIC on Zen 3
+  (`scripts/host-tune.sh avic on`, never tried with a macOS guest).
+- On that desktop the entry's start through reims-ctl, 10 to 18 s into the boot, ends in
+  `rvg_graphics_device_create: invalid argument` with no line from the library: five starts of
+  four boots, none under `strace` (the one traced start, at about 12 s, ran). The same command
+  run directly started at 14 s (traced) and 21 s, and reims-ctl's own at 40 s. The cause is not
+  known, nor whether it is the time or the way of starting: the entry's later tries are what
+  start macOS there. It was not seen on the laptop, whose entry uses 1 GiB pages.
+
 ## Keys
 
 The PC keyboard reaches macOS by position: **Super (Windows key) is ⌘ Command**, Alt is ⌥
@@ -124,11 +175,18 @@ leaves the keyboard (the laptop handles it), and the Globe key has no PC equival
 Fn+volume and Fn+brightness keys work the speakers and the screen. macOS's keyboard layout should
 match the physical one (Brazilian ABNT2, for example).
 
-Linux's own entry is untouched and stays the default; the menu shows for 5 seconds. `install`
-writes three files (`/etc/grub.d/42_macoine`, `/etc/systemd/system/macoine.target`,
-`/etc/systemd/system/macoine-session.service`) and copies `macoine` to `~/.local/bin`; `remove`
-deletes the three files. The entry sets the VM's RAM, vCPUs, topology and borderless windows as
-it starts it; `macoine start` sets a desktop's back.
+Linux's own entry is untouched and stays the default, until `mode default macos`; the menu shows
+for 5 seconds. `install` writes five files (`/etc/grub.d/42_macoine`, and in
+`/etc/systemd/system` `macoine.target`, `macoine-session.service` and `macoine-linux.service`,
+which restarts into Linux once; `/etc/polkit-1/rules.d/49-macoine.rules` lets the entry's user
+start that one unit with no password) and copies `macoine` to `~/.local/bin`; `remove` deletes the
+five files and makes Linux the default again. `mode default` sets `GRUB_DEFAULT=saved` in
+`/etc/default/grub` the first time, keeping the file as it was beside it (`.macoine-bak`). The
+entry sets the VM's RAM, vCPUs, topology and borderless windows as it starts it; `macoine start`
+sets a desktop's back: one display, in a window.
+
+The entry logs its user in with no password, into a session that runs only the VM; macOS asks for
+its own. Where that is not acceptable, leave Linux the default.
 
 ## Speed
 
@@ -137,8 +195,17 @@ it starts it; `macoine start` sets a desktop's back.
   go as fast as the host's SSD takes them (here 215 MB/s in the guest against 133–196 MB/s
   written directly on the host: a DRAM-less SSD 90% full has little fast cache left). Free space
   on the host's SSD speeds the guest's writes up.
-- `scripts/bench-macos-guest.sh` times disk and CPU in the guest over SSH (Remote Login on, key
-  login), for before/after comparisons.
+- `scripts/bench-macos-guest.sh` times disk, CPU and memory in the guest over SSH (Remote Login
+  on, key login), and a clean `swift build` of one package where the Command Line Tools are
+  installed, for before/after comparisons. A start's first run is slower (its first `swift build`
+  took 112 s here against 47 to 48 s after): leave it out.
+- `sudo scripts/host-tune.sh` holds the host settings that need root, each with its way back:
+  `thp on|off`, `compact`, `gpu 3d|auto`, `avic on|off`, `packages`, `status`.
+- `scripts/measure-host.sh` samples what the running VM costs the host beside the guest's RAM:
+  the lowest `MemAvailable`, the GPU memory the guest's work takes out of RAM, how busy the GPU
+  is. The guest's GPU memory is the host's, so on a 16 GB host raise the VM's RAM
+  (`./macoine ctl set mac --memory 9G`) only while that lowest `MemAvailable`, under the guest's
+  heaviest use, stays clear of zero.
 
 ## Limits
 
