@@ -5,6 +5,20 @@ import (
 	"testing"
 )
 
+func TestGalliumBefore(t *testing.T) {
+	for name, want := range map[string]bool{
+		"libgallium-26.0.8-1ubuntu0.3.so": true,
+		"libgallium-25.0.7-2.so":          true,
+		"libgallium-26.2.8.so":            false,
+		"libgallium-27.0.1.so":            false,
+		"libgallium-git.so":               false,
+	} {
+		if got := galliumBefore(name); got != want {
+			t.Errorf("galliumBefore(%q) = %v", name, got)
+		}
+	}
+}
+
 func TestCPUListRoundTrip(t *testing.T) {
 	for _, c := range []struct {
 		list string

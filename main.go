@@ -121,9 +121,9 @@ func start(args []string) error {
 		return err
 	}
 	mem := max(int(memInfoGiB("MemTotal:")*0.6), 4)
-	if err := ctlQuiet("set", vm, "--memory", fmt.Sprintf("%dG", mem), "--cpus", strconv.Itoa(max(runtime.NumCPU()-4, 2)),
+	if err := ctlQuiet(append([]string{"set", vm, "--memory", fmt.Sprintf("%dG", mem), "--cpus", strconv.Itoa(max(runtime.NumCPU()-4, 2)),
 		"--displays", "1", "--borderless", "false",
-		"--extra-args", "", "--env", "REIMS_VGPU_WINDOW=", "--env", "SDL_VIDEODRIVER="+desktopSDLDriver()); err != nil {
+		"--extra-args", "", "--env", "REIMS_VGPU_WINDOW=", "--env", "SDL_VIDEODRIVER=" + desktopSDLDriver()}, videoEnv()...)...); err != nil {
 		return err
 	}
 	if err := ctl("start", vm); err != nil {

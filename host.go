@@ -57,12 +57,50 @@ func speedNotes() []string {
 		notes = append(notes, "AVIC: this CPU has it (xAPIC only, no x2AVIC) and KVM has it off; untested with macOS guests, "+
 			"scripts/host-tune.sh avic on turns it on for an A/B")
 	}
+	if libs, _ := filepath.Glob("/usr/lib/*/libgallium-*.so"); gpuOwnBytes() > 0 && videoDriver() == "" &&
+		len(libs) > 0 && galliumBefore(filepath.Base(libs[0])) {
+		notes = append(notes, "video: this Mesa's radeonsi fails reims-vgpu's import check before 26.2, so each "+
+			"reference frame of a video (the lock screen's 4K one) is copied by the CPU and the GPU's queue stalls "+
+			"behind it: scripts/build-mesa-linux.sh builds 26.2's VA driver for the VM alone")
+	}
 	var st syscall.Statfs_t
 	if syscall.Statfs(dataRoot(), &st) == nil && st.Blocks > 0 && st.Bavail*100/st.Blocks < 15 {
 		notes = append(notes, fmt.Sprintf("the VM's disk is on a filesystem %d%% full: an SSD's writes slow down as its free space goes",
 			100-st.Bavail*100/st.Blocks))
 	}
 	return notes
+}
+
+// videoDriver is the directory of the radeonsi VA-API driver scripts/build-mesa-linux.sh built
+// (its mesa/current), "" where there is none.
+func videoDriver() string {
+	dri := filepath.Join(dataRoot(), "mesa", "current", "lib", "dri")
+	if _, err := os.Stat(filepath.Join(dri, "radeonsi_drv_video.so")); err != nil {
+		return ""
+	}
+	return dri
+}
+
+// videoEnv is the VM's environment for its VA-API: the driver videoDriver found, with its own
+// libdrm ahead of the system's in QEMU's process (one libdrm_amdgpu a process: RADV and the VA
+// driver share its GPU device). Where there is none it clears the three, and the VM takes the
+// system's driver.
+func videoEnv() []string {
+	dri, lib, name := videoDriver(), "", ""
+	if dri != "" {
+		lib, name = filepath.Dir(dri), "radeonsi"
+	}
+	return []string{"--env", "LD_LIBRARY_PATH=" + lib, "--env", "LIBVA_DRIVERS_PATH=" + dri, "--env", "LIBVA_DRIVER_NAME=" + name}
+}
+
+// galliumBefore says whether a libgallium file's Mesa version ("libgallium-26.0.8-1ubuntu0.3.so")
+// is older than 26.2, whose radeonsi passes the import check; one it cannot read is not.
+func galliumBefore(name string) bool {
+	var ma, mi int
+	if _, err := fmt.Sscanf(strings.TrimPrefix(name, "libgallium-"), "%d.%d", &ma, &mi); err != nil {
+		return false
+	}
+	return ma < 26 || ma == 26 && mi < 2
 }
 
 // cpuFlag says whether /proc/cpuinfo's first CPU lists the flag.

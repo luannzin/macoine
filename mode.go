@@ -653,9 +653,9 @@ func traceFirstStart(vm string, displays int) {
 		return
 	}
 	p := makePlan(memInfoGiB("MemTotal:"), cores(), hostKeepGiB(gpuOwnBytes()))
-	if err := ctlQuiet("set", vm, "--memory", fmt.Sprintf("%dG", p.MemGiB), "--cpus", strconv.Itoa(p.vcpus()),
-		"--displays", strconv.Itoa(displays), "--borderless", "true", "--extra-args", strings.TrimSpace(p.smp()+" -snapshot"),
-		"--env", "REIMS_VGPU_WINDOW=", "--env", "SDL_VIDEODRIVER="); err != nil {
+	if err := ctlQuiet(append([]string{"set", vm, "--memory", fmt.Sprintf("%dG", p.MemGiB), "--cpus", strconv.Itoa(p.vcpus()),
+		"--displays", strconv.Itoa(displays), "--borderless", "true", "--extra-args", strings.TrimSpace(p.smp() + " -snapshot"),
+		"--env", "REIMS_VGPU_WINDOW=", "--env", "SDL_VIDEODRIVER="}, videoEnv()...)...); err != nil {
 		logAttempt("traced first start: not set up: %v", err)
 		return
 	}
@@ -890,9 +890,9 @@ func startVM(vm string, displays int, direct bool) (int, error) {
 	}
 	// SDL_VIDEODRIVER cleared: a desktop's x11 (macoine start on GNOME) is
 	// not sway's; SDL picks there.
-	if err := ctlQuiet("set", vm, "--memory", fmt.Sprintf("%dG", mem), "--cpus", strconv.Itoa(or(len(pin), p.vcpus())),
+	if err := ctlQuiet(append([]string{"set", vm, "--memory", fmt.Sprintf("%dG", mem), "--cpus", strconv.Itoa(or(len(pin), p.vcpus())),
 		"--displays", strconv.Itoa(displays), "--borderless", "true", "--extra-args", extra,
-		"--env", "REIMS_VGPU_WINDOW=", "--env", "SDL_VIDEODRIVER="); err != nil {
+		"--env", "REIMS_VGPU_WINDOW=", "--env", "SDL_VIDEODRIVER="}, videoEnv()...)...); err != nil {
 		return 0, err
 	}
 	dir := vmDir(vm)

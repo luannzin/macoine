@@ -10,6 +10,7 @@ read it first, and keep it true as the code changes.
 
 ```sh
 scripts/build-runtime-linux.sh                   # the runtime, about 10 minutes the first time
+scripts/build-mesa-linux.sh                      # AMD: Mesa 26.2's VA driver for the VM, about 5 minutes
 PATH=/usr/lib/go-1.26/bin:$PATH go vet ./...
 PATH=/usr/lib/go-1.26/bin:$PATH go test ./...    # needs no VM; the GRUB test needs grub-script-check
 PATH=/usr/lib/go-1.26/bin:$PATH go build         # ./macoine
@@ -25,7 +26,9 @@ The macOS entry runs `~/.local/bin/macoine`, a copy `mode install` makes: after 
   `scripts/bench-macos-guest.sh` shows it beyond the noise: three runs after one warm-up run, the
   guest's load settled first, `scripts/measure-host.sh` alongside. What was measured and rejected
   goes under "Measured and left out" in the README; what is set but not measured is listed there as
-  such. Say which of the two a claim is.
+  such. Say which of the two a claim is. Smoothness is measured the same way with
+  `scripts/measure-frames.sh` (frames a second and stalls, from the present timing log), the
+  screen kept awake.
 - **Never weaken the host's security** to gain speed: CPU vulnerability mitigations stay on
   (no `mitigations=off`, no `vmscape=off`), unless the machine's owner asks for it in so many
   words.
@@ -47,7 +50,8 @@ The macOS entry runs `~/.local/bin/macoine`, a copy `mode install` makes: after 
 3. After Setup Assistant: `ctl eject`, the SSH key, `scripts/tune-macos-guest.sh`. Ask the user
    whether they want Reduce Transparency: it makes Tahoe plainer.
 4. Baseline, then one change at a time: virtio disk, `host-tune.sh thp on`, `macoine start`'s
-   protection, then the entry (`mode install`, its 2 MiB pages against `--pages 1g`).
+   protection, on AMD the VA driver (`doctor` says when it is needed), then the entry
+   (`mode install`, its 2 MiB pages against `--pages 1g`).
 5. Only then offer `mode default macos`, and say what it means: the PC logs into Linux with no
    password to run the VM.
 
@@ -82,6 +86,18 @@ guess at the margin, not a measured one.
   of CPU copy a frame (the VM's `qemu.log`, "the CPU copied N, X ms each" as a video session
   ends) and played visibly slow, so `mode install` defaults to 2 MiB pages since 2026-12-01 and
   `--pages 1g` is the opt-in. The two are not otherwise compared.
-- `macoine ctl stop` with macOS at its login window answered "powered off", not "shut down", the
-  two times it was tried.
+- **radeonsi before Mesa 26.2 fails reims-vgpu's video import check** (`in place: NV12 Err`,
+  `P010 Err` in `qemu.log`; `vaapi-probe` in reims-vgpu's examples shows it without a VM), so
+  with 2 MiB pages too every reference frame is copied by the CPU and WindowServer's GPU work
+  waits 7–10 ms behind those copies. `scripts/build-mesa-linux.sh` is the fix (README, "Speed").
+  What is left on 26.2.8: a present waits about 6 ms (median) for WindowServer's GPU work, which
+  starts that long after its commit; cause not found. Not the video-processing copy of each
+  reference: decoding references straight into their caches (README, "Measured and left out")
+  took the GPU from about 51% to 41% busy and left that wait and the frames a second as they were.
+- `macoine ctl stop` with macOS at its login window or its lock screen answered "powered off",
+  not "shut down" (three times), and macOS then asks for the password at its next boot: no
+  automatic login.
+- To measure the lock screen from Linux: Control-Command-Q over QMP (`send-key`) locks macOS;
+  its screen sleeps about 20 s on, and absolute pointer moves (`input-send-event`) keep it awake.
+  Relative ones did not wake it. A QMP `screendump` shows what the screen shows.
 - The runtime's sources are in `.build/src/reims-vgpu` after a build: read them rather than guess.

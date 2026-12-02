@@ -29,6 +29,7 @@ a few patches of its own (`patches/`) and drives its `reims-ctl`.
 
 ```sh
 scripts/build-runtime-linux.sh                 # runtime: about 10 minutes the first time
+scripts/build-mesa-linux.sh                    # AMD GPUs with Mesa before 26.2: the VM's video driver
 PATH=/usr/lib/go-1.26/bin:$PATH go build       # ./macoine
 ```
 
@@ -166,6 +167,11 @@ one power budget):
   faster.
 - passt over vhost-user: passt 2026-01-20 (Ubuntu 26.04's) dies as QEMU connects
   (`Failed to add fd to epoll`); its socket is fast enough.
+- A video's reference frames decoded straight into the guest's surfaces (reims-vgpu's
+  `CachedReferences`, its B95), in place of Mesa 26.2.8's video-processing copy of each: the lock
+  screen's 4K video, three windows of 21 s on the GNOME desktop, gave 52.4–54.2 frames a second
+  against 53.5–53.8, with the GPU 40–43% busy against 51–52%. No gain in frames, and the decoder
+  then reads memory Vulkan leaves undocumented to it once acquired.
 
 Set here and not measured yet, on a 16 GB desktop (a 6-core Zen 3 APU with a 512 MiB carve-out,
 Debian 13, Linux 7.3), where only a baseline was timed:
@@ -212,6 +218,19 @@ its own. Where that is not acceptable, leave Linux the default.
   go as fast as the host's SSD takes them (here 215 MB/s in the guest against 133–196 MB/s
   written directly on the host: a DRAM-less SSD 90% full has little fast cache left). Free space
   on the host's SSD speeds the guest's writes up.
+- Video on an AMD GPU: `scripts/build-mesa-linux.sh` builds Mesa 26.2.8's radeonsi VA-API
+  driver, with the libdrm it needs, into `~/.local/share/macoine/mesa` (about 5 minutes, no
+  root; the system's Mesa stays as it is), and `macoine start` and the macOS entry give it to the
+  VM alone. Ubuntu 26.04's Mesa 26.0.8 fails reims-vgpu's check of its video processing (a
+  sample comes out changed), so every reference frame of a video is read back and copied by the
+  CPU, and macOS's compositor waits behind those copies on the GPU. Measured on the lock
+  screen's 4K HEVC wallpaper video, the VM on this laptop's GNOME desktop, three windows of 21 s
+  each with the screen awake: 49.2–50.2 frames a second with 52–57 stalls of 3 refreshes or
+  more against 53.5–53.8 and 0–1 with 26.2.8, every reference frame landing on the GPU instead
+  of 1801 a session copied by the CPU at 4.1–4.5 ms each. Not measured yet in the macOS entry.
+  `macoine doctor` says where the build is missing.
+- `scripts/measure-frames.sh` counts macOS's frames a second and its stalls from the VM's log
+  (it says which log level it needs).
 - `scripts/bench-macos-guest.sh` times disk, CPU and memory in the guest over SSH (Remote Login
   on, key login), and a clean `swift build` of one package where the Command Line Tools are
   installed, for before/after comparisons. A start's first run is slower (its first `swift build`
@@ -223,6 +242,20 @@ its own. Where that is not acceptable, leave Linux the default.
   is. The guest's GPU memory is the host's, so on a 16 GB host raise the VM's RAM
   (`./macoine ctl set mac --memory 9G`) only while that lowest `MemAvailable`, under the guest's
   heaviest use, stays clear of zero.
+
+## Tuning macOS from inside, with Claude Code
+
+In macOS's Terminal (git asks for the Command Line Tools the first time):
+
+```sh
+curl -fsSL https://claude.ai/install.sh | bash
+git clone https://github.com/luannzin/macoine ~/macoine && cd ~/macoine/guest && claude
+```
+
+[`guest/CLAUDE.md`](guest/CLAUDE.md) keeps that session to macOS itself: it measures with
+`guest/measure.sh` before and after, changes one thing at a time, and logs each change with the
+command that undoes it in `~/macoine-changes.md`. The Linux host stays out of its reach; what
+only the host can fix it leaves for a session on Linux.
 
 ## Limits
 
