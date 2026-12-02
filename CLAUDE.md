@@ -96,7 +96,9 @@ guess at the margin, not a measured one.
   took the GPU from about 51% to 41% busy and left that wait and the frames a second as they were.
 - `macoine ctl stop` with macOS at its login window or its lock screen answered "powered off",
   not "shut down" (three times), and macOS then asks for the password at its next boot: no
-  automatic login.
+  automatic login. Once, the start after such a power-off stopped at the TianoCore logo with no
+  OpenCore line in `serial.log`; a QMP `system_reset` booted it. The entry resets that by itself
+  (`modeRun`, 45 s with no "EB|"); `macoine start` does not.
 - To measure the lock screen from Linux: Control-Command-Q over QMP (`send-key`) locks macOS;
   its screen sleeps about 20 s on, and absolute pointer moves (`input-send-event`) keep it awake.
   Relative ones did not wake it. A QMP `screendump` shows what the screen shows.

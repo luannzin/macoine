@@ -65,6 +65,17 @@ func TestPlanOfASixCoreDesktop(t *testing.T) {
 	}
 }
 
+// The serial logs of the hang (the firmware's console codes alone) and of a boot.
+func TestBeforeOpenCore(t *testing.T) {
+	hung := "\x1b[2J\x1b[001;001H\x1b[=3h\x1b[2J\x1b[001;001H\x1b[8;056;240t\x1b[2J\x1b[001;001H"
+	booted := hung + "#[EB|LOG:EXITBS:START] _\n#[EB|LOG:EXITBS:END] _\n#[EB|B:BOOT]\n"
+	for log, want := range map[string]bool{hung: true, booted: false, "": false} {
+		if got := beforeOpenCore([]byte(log)); got != want {
+			t.Errorf("beforeOpenCore(%q) = %v", log, got)
+		}
+	}
+}
+
 func TestHostKeepFollowsTheGPUsOwnMemory(t *testing.T) {
 	for _, c := range []struct {
 		own  uint64

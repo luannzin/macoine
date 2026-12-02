@@ -528,7 +528,7 @@ func modeRun(args []string) error {
 		return err
 	}
 	dir := vmDir(args[0])
-	resets := 0
+	resets, stalls, began := 0, 0, time.Now()
 	for {
 		if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); err != nil {
 			return run("systemctl", "poweroff")
@@ -547,8 +547,24 @@ func modeRun(args []string) error {
 				fmt.Fprintln(os.Stderr, "macoine: resetting the VM after OpenCore halted:", err)
 			}
 		}
+		// The firmware stopped once before OpenCore, after a forced power-off: its
+		// TianoCore logo stayed, and the serial log held its own output but none of
+		// OpenCore's, whose "EB|" lines came within seconds of every other start.
+		// That gets a reset too, 45 s on, three times at most.
+		if beforeOpenCore(b) && stalls < 3 && time.Since(began) > 45*time.Second {
+			stalls, began = stalls+1, time.Now()
+			if _, err := qmp(filepath.Join(dir, "qmp.sock"), `{"execute":"system_reset"}`); err != nil {
+				fmt.Fprintln(os.Stderr, "macoine: resetting the VM stuck before OpenCore:", err)
+			}
+		}
 		time.Sleep(2 * time.Second)
 	}
+}
+
+// beforeOpenCore says whether a VM's serial log shows the firmware's output and none of
+// OpenCore's: a log with logs off, empty, says nothing.
+func beforeOpenCore(serial []byte) bool {
+	return len(serial) > 0 && !bytes.Contains(serial, []byte("EB|"))
 }
 
 // attemptsLog is where the entry's starts of this boot say how each went.

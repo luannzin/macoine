@@ -129,7 +129,9 @@ The entry boots the same kernel into a Linux that runs nothing but the VM:
 - If sway can't start (twice here it found the GPU still taken as the boot splash quit), the
   session tries again, and after 5 failures in a minute restarts the PC, into Linux. If
   OpenCore halts (once here it failed to read its own first driver, from a disk that read fine
-  before and after), the entry resets the VM, up to 3 times.
+  before and after), or the firmware stops before OpenCore (once here, after a forced power-off:
+  45 s with no line of OpenCore's in the VM's `logs/serial.log`), the entry resets the VM, up to
+  3 times each.
 - **Network**: passt instead of QEMU's built-in SLIRP: 3.2–3.4 Gbit/s host to guest here.
 - The VM's RAM never goes to swap or zram, its CPU time comes first, and the OOM killer takes
   other processes before it.
