@@ -4,7 +4,9 @@ macoine runs x86-64 macOS Tahoe 26 in a KVM virtual machine on a Linux PC, with 
 host's Vulkan driver through [reims-vgpu](https://github.com/steelbrain/reims-vgpu). It is a small
 Go program (`main.go`, `host.go`, `mode.go`) that drives reims-vgpu's `reims-ctl`, a patch queue
 for the runtime (`patches/`), and shell scripts (`scripts/`). The README is the user's manual:
-read it first, and keep it true as the code changes.
+read it first, and keep it true as the code changes. It started as a fork of Nwflower/Reims-Go and
+is its own project now (README, "Where it came from"). `tools/logo.py` draws the README's banner
+into `assets/` (the dusk palette of luannzin's lines: `luannzin-online-presence/CLAUDE.md`).
 
 ## Build and test
 

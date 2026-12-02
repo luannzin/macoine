@@ -1,18 +1,44 @@
-# macoine
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/banner.png">
+    <img src="assets/banner.webp" alt="macoine: macOS on your Linux PC" width="100%">
+  </picture>
+</p>
 
-macOS on a Linux PC as if it were a second OS: a **macOS** entry in the boot menu starts a Linux
-that does nothing but run a macOS VM, tuned for it and full screen on every screen. Your Linux
-entry stays as it was.
+<p align="center">
+  <a href="#install"><b>Install</b></a> ·
+  <a href="#use">Use</a> ·
+  <a href="#the-macos-entry">The macOS entry</a> ·
+  <a href="#speed">Speed</a> ·
+  <a href="#how-it-works">How it works</a>
+</p>
+
+macoine puts macOS on a Linux PC as if it were a second OS. The boot menu gets a **macOS** entry,
+and picking it starts a Linux that does nothing but run a macOS VM, tuned for it and full screen on
+every screen. Your Linux entry stays as it was, and the same VM also runs in a window on your Linux
+desktop.
 
 The VM is [reims-vgpu](https://github.com/steelbrain/reims-vgpu)'s: x86-64 macOS (Tahoe 26, the
 last x86 macOS) under KVM, with Metal on your GPU's Vulkan driver. macoine builds its runtime with
-a few patches of its own (`patches/`) and drives its `reims-ctl`.
+a few patches of its own (`patches/`), drives its `reims-ctl`, and adds what goes around it: the
+boot entry, the host's tuning, and scripts that measure each change.
 
-## Needs
+From nothing to macOS, in order:
+
+1. [Install](#install): the packages, the runtime and `macoine`, then `./macoine doctor`. The
+   runtime takes about 10 minutes to build the first time.
+2. [Use](#use): create the VM (macOS comes from Apple, about 18 GB), install macOS in it, and set
+   macOS up for the VM over SSH.
+3. [The macOS entry](#the-macos-entry): add it to the boot menu and restart into it.
+
+## Install
+
+What it needs:
 
 - x86-64 with VT-x/AMD-V, a Vulkan GPU driver, Linux 7.2 or later for the macOS entry (Ubuntu
   26.04: `sudo apt install linux-oem-26.04b`; 6.13 to 7.1 run in a slower small-page mode).
 - A stable TSC: `macoine doctor` says so, and how to fix it if not.
+- [rustup](https://rustup.rs): reims-vgpu pins its Rust toolchain, and rustup fetches it.
 - Build packages (Ubuntu/Debian), as upstream's `scripts/install-ctl.sh` lists them, plus Go:
 
   ```sh
@@ -25,18 +51,24 @@ a few patches of its own (`patches/`) and drives its `reims-ctl`.
     libudev-dev libgtk-3-dev golang-1.26-go
   ```
 
-## Build
+Then build it:
 
 ```sh
+git clone https://github.com/luannzin/macoine && cd macoine
 scripts/build-runtime-linux.sh                 # runtime: about 10 minutes the first time
 scripts/build-mesa-linux.sh                    # AMD GPUs with Mesa before 26.2: the VM's video driver
 PATH=/usr/lib/go-1.26/bin:$PATH go build       # ./macoine
+./macoine doctor                               # the host, then reims-ctl's own checks
 ```
+
+The runtime is reims-ctl, reims-util and QEMU with reims-vgpu's library in it, built from a pinned
+commit with `patches/` applied. It goes to `~/.local/share/macoine/runtimes/` (`$MACOINE_DATA`
+moves it), beside the VMs. It links this distro's own libraries, so another distro builds its own.
+Run the script again after a pull: it builds only what changed.
 
 ## Use
 
 ```sh
-./macoine doctor                               # the host, then reims-ctl's own checks
 ./macoine ctl create mac --macos tahoe --ssh-port 2222 --start   # a VM, its SSH on 127.0.0.1:2222
 ./macoine                                      # or reims-ctl's interface, to make one there
 ./macoine start mac                            # on this desktop: 60% of the RAM, all but 4 CPUs
@@ -155,40 +187,22 @@ the host's CPU and memory, beside the vCPUs. The first two cores keep that work 
 frames don't wait on macOS's own load. `macoine mode status`, run in the entry, shows what Linux
 actually has left.
 
-Measured and left out, on this laptop (Ryzen 7 5700U, a 15 W-class APU whose CPU and GPU share
-one power budget):
+### What install changes
 
-- `-overcommit cpu-pm=on` (the guest's idle halts the CPU with no VM exit): the package drew
-  12.1 W against 7.75 W with 6 idle vCPUs, about 0.7 W a vCPU, which the busy cores' boost
-  would lose. KVM's halt polling covers short idles instead.
-- The GPU held at its top clocks (`power_dpm_force_performance_level=high`), for the same power
-  budget; the 3D profile raises clocks quickly under load and still lowers them idle.
-- AVIC (interrupts with no VM exit): macOS runs x2APIC under KVM, which Zen 2's AVIC can't
-  accelerate, and KVM turns its IPI half off on Zen 2 for erratum 1235.
-- A raw disk image instead of qcow2: reads matched (2 GiB uncached in 2.6–2.9 s), writes were no
-  faster.
-- passt over vhost-user: passt 2026-01-20 (Ubuntu 26.04's) dies as QEMU connects
-  (`Failed to add fd to epoll`); its socket is fast enough.
-- A video's reference frames decoded straight into the guest's surfaces (reims-vgpu's
-  `CachedReferences`, its B95), in place of Mesa 26.2.8's video-processing copy of each: the lock
-  screen's 4K video, three windows of 21 s on the GNOME desktop, gave 52.4–54.2 frames a second
-  against 53.5–53.8, with the GPU 40–43% busy against 51–52%. No gain in frames, and the decoder
-  then reads memory Vulkan leaves undocumented to it once acquired.
+Linux's own entry is untouched and stays the default, until `mode default macos`; the menu shows
+for 5 seconds. `install` writes five files (`/etc/grub.d/42_macoine`, and in
+`/etc/systemd/system` `macoine.target`, `macoine-session.service` and `macoine-linux.service`,
+which restarts into Linux once; `/etc/polkit-1/rules.d/49-macoine.rules` lets the entry's user
+start that one unit with no password) and copies `macoine` to `~/.local/bin` (run again, it
+refreshes the copy and `~/.config/macoine/sway.conf`, and asks for sudo only where the five files
+would change or it cannot read them: Ubuntu keeps `/etc/polkit-1/rules.d` from users); `remove`
+deletes the five files and makes Linux the default again. `mode default` sets `GRUB_DEFAULT=saved`
+in `/etc/default/grub` the first time, keeping the file as it was beside it (`.macoine-bak`). The
+entry sets the VM's RAM, vCPUs, topology and borderless windows as it starts it; `macoine start`
+sets a desktop's back: one display, in a window.
 
-Set here and not measured yet, on a 16 GB desktop (a 6-core Zen 3 APU with a 512 MiB carve-out,
-Debian 13, Linux 7.3), where only a baseline was timed:
-
-- `--pages thp` against 1 GiB pages in the entry; the VM's swap and CPU protection and the
-  performance profile in `macoine start`; Mesa 26.2 against Debian's 25.0 for the VM alone
-  (`VK_DRIVER_FILES`); `-smp cores=4,threads=2` pinned against 8 flat vCPUs; AVIC on Zen 3
-  (`scripts/host-tune.sh avic on`, never tried with a macOS guest).
-- On that desktop the entry's start through reims-ctl, 10 to 18 s into the boot, ends in
-  `rvg_graphics_device_create: invalid argument` with no line from the library: five starts of
-  four boots, none under `strace` (the one traced start, at about 12 s, ran). The same command
-  run directly started at 14 s (traced) and 21 s, and reims-ctl's own at 40 s. The cause is not
-  known, nor whether it is the time or the way of starting: the entry's later tries are what
-  start macOS there. It was not seen on the laptop while its entry used 1 GiB pages; whether
-  2 MiB pages, its default since, bring it there is not known yet (`entry-attempts.log` will say).
+The entry logs its user in with no password, into a session that runs only the VM; macOS asks for
+its own. Where that is not acceptable, leave Linux the default.
 
 ## Keys
 
@@ -198,20 +212,6 @@ Settings → Keyboard → Keyboard Shortcuts → Modifier Keys → Option ↔ Co
 leaves the keyboard (the laptop handles it), and the Globe key has no PC equivalent; the laptop's
 Fn+volume and Fn+brightness keys work the speakers and the screen. macOS's keyboard layout should
 match the physical one (Brazilian ABNT2, for example).
-
-Linux's own entry is untouched and stays the default, until `mode default macos`; the menu shows
-for 5 seconds. `install` writes five files (`/etc/grub.d/42_macoine`, and in
-`/etc/systemd/system` `macoine.target`, `macoine-session.service` and `macoine-linux.service`,
-which restarts into Linux once; `/etc/polkit-1/rules.d/49-macoine.rules` lets the entry's user
-start that one unit with no password) and copies `macoine` to `~/.local/bin` (run again, it
-refreshes the copy and `~/.config/macoine/sway.conf`, and asks for sudo only where the five files
-would change or it cannot read them: Ubuntu keeps `/etc/polkit-1/rules.d` from users); `remove` deletes the five files and makes Linux the default again. `mode default`
-sets `GRUB_DEFAULT=saved` in `/etc/default/grub` the first time, keeping the file as it was beside
-it (`.macoine-bak`). The entry sets the VM's RAM, vCPUs, topology and borderless windows as it
-starts it; `macoine start` sets a desktop's back: one display, in a window.
-
-The entry logs its user in with no password, into a session that runs only the VM; macOS asks for
-its own. Where that is not acceptable, leave Linux the default.
 
 ## Speed
 
@@ -245,6 +245,44 @@ its own. Where that is not acceptable, leave Linux the default.
   (`./macoine ctl set mac --memory 9G`) only while that lowest `MemAvailable`, under the guest's
   heaviest use, stays clear of zero.
 
+### Measured and left out
+
+On this laptop (Ryzen 7 5700U, a 15 W-class APU whose CPU and GPU share one power budget):
+
+- `-overcommit cpu-pm=on` (the guest's idle halts the CPU with no VM exit): the package drew
+  12.1 W against 7.75 W with 6 idle vCPUs, about 0.7 W a vCPU, which the busy cores' boost
+  would lose. KVM's halt polling covers short idles instead.
+- The GPU held at its top clocks (`power_dpm_force_performance_level=high`), for the same power
+  budget; the 3D profile raises clocks quickly under load and still lowers them idle.
+- AVIC (interrupts with no VM exit): macOS runs x2APIC under KVM, which Zen 2's AVIC can't
+  accelerate, and KVM turns its IPI half off on Zen 2 for erratum 1235.
+- A raw disk image instead of qcow2: reads matched (2 GiB uncached in 2.6–2.9 s), writes were no
+  faster.
+- passt over vhost-user: passt 2026-01-20 (Ubuntu 26.04's) dies as QEMU connects
+  (`Failed to add fd to epoll`); its socket is fast enough.
+- A video's reference frames decoded straight into the guest's surfaces (reims-vgpu's
+  `CachedReferences`, its B95), in place of Mesa 26.2.8's video-processing copy of each: the lock
+  screen's 4K video, three windows of 21 s on the GNOME desktop, gave 52.4–54.2 frames a second
+  against 53.5–53.8, with the GPU 40–43% busy against 51–52%. No gain in frames, and the decoder
+  then reads memory Vulkan leaves undocumented to it once acquired.
+
+### Set here and not measured yet
+
+On a 16 GB desktop (a 6-core Zen 3 APU with a 512 MiB carve-out, Debian 13, Linux 7.3), where only
+a baseline was timed:
+
+- `--pages thp` against 1 GiB pages in the entry; the VM's swap and CPU protection and the
+  performance profile in `macoine start`; Mesa 26.2 against Debian's 25.0 for the VM alone
+  (`VK_DRIVER_FILES`); `-smp cores=4,threads=2` pinned against 8 flat vCPUs; AVIC on Zen 3
+  (`scripts/host-tune.sh avic on`, never tried with a macOS guest).
+- On that desktop the entry's start through reims-ctl, 10 to 18 s into the boot, ends in
+  `rvg_graphics_device_create: invalid argument` with no line from the library: five starts of
+  four boots, none under `strace` (the one traced start, at about 12 s, ran). The same command
+  run directly started at 14 s (traced) and 21 s, and reims-ctl's own at 40 s. The cause is not
+  known, nor whether it is the time or the way of starting: the entry's later tries are what
+  start macOS there. It was not seen on the laptop while its entry used 1 GiB pages; whether
+  2 MiB pages, its default since, bring it there is not known yet (`entry-attempts.log` will say).
+
 ## Tuning macOS from inside, with Claude Code
 
 In macOS's Terminal (git asks for the Command Line Tools the first time):
@@ -259,13 +297,62 @@ git clone https://github.com/luannzin/macoine ~/macoine && cd ~/macoine/guest &&
 command that undoes it in `~/macoine-changes.md`. The Linux host stays out of its reach; what
 only the host can fix it leaves for a session on Linux.
 
+## How it works
+
+```
+boot menu
+├─ Linux              your desktop, as it was: `macoine start` runs the VM in a window
+└─ macOS (macoine)    the same kernel, booted into a session that runs only the VM
+                      └─ sway ── QEMU on KVM ── macOS Tahoe 26
+                                  │               └─ reims-vgpu's kexts and Metal bundle
+                                  │                  (in the VM's OpenCore image)
+                                  └─ reims-vgpu's library: Metal → Vulkan, on your GPU
+```
+
+- **The GPU.** macOS sees a virtual GPU, reims-vgpu's PCI `1234:5247`. reims-vgpu's kexts drive
+  it, and its Metal bundle turns macOS's Metal calls into the device's command stream.
+  `reims-ctl` puts both in the VM's OpenCore image, so nothing gets installed in macOS. On the
+  Linux side, QEMU hands that stream to reims-vgpu's library, which runs it on Vulkan through
+  [metal2vulkan](https://github.com/steelbrain/metal2vulkan) and draws each of macOS's displays
+  in a window. macOS's video decodes on your GPU too (VA-API, or NVDEC on NVIDIA).
+- **The runtime.** `scripts/build-runtime-linux.sh` builds reims-vgpu at a pinned commit with the
+  patch queue applied in [`patches/series.txt`](patches/series.txt)'s order. Each patch is meant
+  to go upstream; [`patches/README.md`](patches/README.md) says what each one does.
+- **macoine.** A Go program with no dependencies (`main.go`, `host.go`, `mode.go`). `macoine ctl`
+  runs any reims-ctl command on macoine's data, `start` sizes the VM for a desktop and protects
+  it, `doctor` checks the host, and `mode` writes the boot entry: `makePlan` in `mode.go` decides
+  the RAM, the CPUs and the pages for this host, and `mode status` shows what it gave.
+- **The entry.** A GRUB entry boots the same kernel with the entry's command line (isolated CPUs,
+  masked services) into `macoine.target`, where `macoine-session.service` runs sway with macOS's
+  displays full screen and starts the VM.
+- **The guest.** `scripts/tune-macos-guest.sh` sets macOS up for a VM over SSH, and
+  [`guest/CLAUDE.md`](guest/CLAUDE.md) is for a Claude Code session inside macOS.
+
+`python3 tools/logo.py` draws the banner on top into `assets/` (needs Pillow).
+
 ## Limits
 
 - x86 macOS runs Intel and universal apps only: Apple-silicon-only apps say "not supported on this
   Mac". Tahoe is the last x86 macOS.
+- reims-vgpu's guest drivers load on macOS 26.4 and later.
 - No Docker Desktop or VMs inside macOS on an AMD host (macOS's hypervisor needs Intel's VMX).
 - GPU speed is your GPU's, through a Metal-to-Vulkan translation: fine for the desktop, apps and
   Safari testing, not a measure of a real Mac's GPU.
+
+## Where it came from
+
+macoine started as a fork of [Reims-Go](https://github.com/Nwflower/Reims-Go), a Windows app
+around the same runtime. The Windows app is gone and macoine went its own way; what's left of
+Reims-Go is `reims-ctl-virtio-discard-iothread.patch` and a few lines of `main.go`. The VM, its
+virtual GPU and its macOS drivers are [steelbrain](https://github.com/steelbrain)'s
+[reims-vgpu](https://github.com/steelbrain/reims-vgpu).
+
+## Thanks
+
+[juliosulato](https://github.com/juliosulato) brought macoine up on a 16 GB desktop where it had
+never run ([#2](https://github.com/luannzin/macoine/pull/2)): `macoine start`'s protection of the
+VM, 2 MiB pages for the entry, `mode default` with its way back to Linux, `host-tune.sh`,
+`measure-host.sh`, and the entry's retries when its first start fails there.
 
 ## License
 
